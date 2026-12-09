@@ -31,6 +31,10 @@ ADB = os.environ.get("ADB", "adb")
 CCH = "/data/local/tmp/.cch"
 PORT = 8080
 
+# 多设备时用户选中的那台。设了就所有 adb 命令自动加 -s <serial>，
+# 否则 adb 会直接报 "more than one device"。
+TARGET_SERIAL = os.environ.get("ADB_SERIAL") or None
+
 # 提权方式：None=没探测，"shell"=adb shell 本身已是 root，"cch"=走 /data/local/tmp/.cch
 ROOT_MODE = None
 
@@ -59,27 +63,180 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CERT_DIR = os.path.join(HERE, "certs")
 
 
+def _resolve_adb():
+    """挑一个能用的 adb。优先级：
+       1) 环境变量 ADB
+       2) 本目录下的 adb.exe（用户把 platform-tools 放这里最省事）
+       3) PATH 里的 adb
+    """
+    env = os.environ.get("ADB")
+    if env:
+        return env
+    local = os.path.join(HERE, "adb.exe" if sys.platform == "win32" else "adb")
+    if os.path.isfile(local):
+        return local
+    return "adb"
+
+
+# 上面 ADB 只是个初值，这里按实际环境定下来
+ADB = _resolve_adb()
+
+
 # ---------------- adb 封装 ----------------
+class AdbMissing(RuntimeError):
+    """电脑上没有 adb，或者 ADB 环境变量指错了"""
+
+
+def _adb_available():
+    """adb 能不能真正跑起来。结果缓存，避免每个请求都探一次。
+
+    注意不能只看有没有抛 FileNotFoundError：Windows 上常见「PATH 里有个 adb
+    但依赖的 DLL 缺失」的情况，这时进程能起来、返回码却是 0xC0000135 之类的
+    错误码，stdout 是空的。所以要求返回码为 0 且真的有输出。"""
+    global _ADB_OK
+    if _ADB_OK is not None:
+        return _ADB_OK
+    try:
+        p = subprocess.run([ADB, "version"], capture_output=True, timeout=8)
+        text = (p.stdout + p.stderr).decode("utf-8", "replace")
+        # 正常输出里一定带 "Android Debug Bridge"
+        _ADB_OK = p.returncode == 0 and "Android Debug Bridge" in text
+        if not _ADB_OK and p.returncode not in (0, None):
+            global ADB_BROKEN
+            # 0xC0000135 = STATUS_DLL_NOT_FOUND，platform-tools 里只拷了 adb.exe
+            if p.returncode & 0xFFFFFFFF == 0xC0000135:
+                ADB_BROKEN = ("找到了 %s，但缺少依赖 DLL。platform-tools 要把 "
+                              "AdbWinApi.dll、AdbWinUsbApi.dll 一起放进来" % ADB)
+            else:
+                ADB_BROKEN = "adb 无法运行（返回码 0x%X）" % (p.returncode & 0xFFFFFFFF)
+    except (FileNotFoundError, OSError):
+        _ADB_OK = False
+    except subprocess.TimeoutExpired:
+        _ADB_OK = False
+    return _ADB_OK
+
+
+_ADB_OK = None
+ADB_BROKEN = None  # 有 adb 但跑不起来时的具体原因
+
+
+def adb_hint():
+    """给用户看的 adb 问题说明"""
+    if ADB_BROKEN:
+        return ADB_BROKEN
+    return ("电脑上没找到可用的 adb。本程序目录里应该自带 adb.exe、"
+            "AdbWinApi.dll、AdbWinUsbApi.dll 三个文件，缺了就重新解压一份；"
+            "也可以用环境变量 ADB 指向自己的 adb.exe")
+
+
+def _adb_cmd(sub):
+    """拼出 adb 命令。多设备时自动加 -s <serial>，
+    否则 adb 会以 'more than one device' 拒绝执行。"""
+    cmd = [ADB]
+    if TARGET_SERIAL:
+        cmd += ["-s", TARGET_SERIAL]
+    return cmd + list(sub)
+
+
+def list_devices():
+    """列出所有已连接的设备。
+
+    返回 [{serial, state, model}]，state 一般是 device / unauthorized / offline。
+    adb devices -l 的格式：
+        <serial>  device product:xxx model:MI_9 device:cepheus transport_id:1
+    """
+    if not _adb_available():
+        return []
+    try:
+        p = subprocess.run([ADB, "devices", "-l"],
+                           capture_output=True, timeout=15)
+    except Exception:
+        return []
+    text = (p.stdout + p.stderr).decode("utf-8", "replace")
+    out = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("List of devices"):
+            continue
+        # adb 启动 daemon 时会往 stderr 打日志，这些不是设备行，别混进来
+        if line.startswith(("* daemon", "adb server", "* ", "error:", "cannot ")):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        serial, state = parts[0], parts[1]
+        # 状态必须是 adb 认识的那几种，避免把日志行当成设备
+        if state not in ("device", "offline", "unauthorized", "recovery",
+                         "sideload", "bootloader", "rescue", "host"):
+            continue
+        model = ""
+        for tok in parts[2:]:
+            if tok.startswith("model:"):
+                # adb 把型号里的空格写成下划线
+                model = tok[6:].replace("_", " ")
+                break
+        out.append({"serial": serial, "state": state, "model": model})
+    # 同一台设备可能被列出多次，去重
+    seen, uniq = set(), []
+    for d in out:
+        if d["serial"] not in seen:
+            seen.add(d["serial"])
+            uniq.append(d)
+    return uniq
+
+
+def set_target(serial):
+    """切换目标设备。传 None / 空表示不指定（单设备时等价）。"""
+    global TARGET_SERIAL
+    TARGET_SERIAL = serial or None
+    # 换了设备，之前探测的 root 方式不一定还成立
+    global ROOT_MODE
+    ROOT_MODE = None
+    return TARGET_SERIAL
+
+
+def pick_auto_device():
+    """没指定设备时自动挑一台：优先唯一一台 device 状态的。
+    返回 (serial, 说明)。多台在线时返回 (None, 提示语)，交给用户选。"""
+    devs = list_devices()
+    ready = [d for d in devs if d["state"] == "device"]
+    if len(ready) == 1:
+        return ready[0]["serial"], ""
+    if not ready:
+        bad = [d for d in devs if d["state"] != "device"]
+        if bad:
+            return None, ("设备已连接但未授权（%s）—— 看手机屏幕点「允许 USB 调试」"
+                          % ", ".join(d["serial"] for d in bad))
+        return None, "没有已连接的设备"
+    return None, "检测到 %d 台设备，请先在上面选择要操作哪一台" % len(ready)
+
+
 def adb_shell(cmd, timeout=60):
     """整个命令作为单个 argv 传，避免 Windows 下被二次拆引号"""
     try:
-        p = subprocess.run([ADB, "shell", cmd],
+        p = subprocess.run(_adb_cmd(["shell", cmd]),
                            capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return "[timeout]"
-    except FileNotFoundError:
-        print("[!] 找不到 adb，设置环境变量 ADB 指向 adb.exe")
-        sys.exit(1)
+    except (FileNotFoundError, OSError):
+        return ""
     return (p.stdout + p.stderr).decode("utf-8", "replace").strip()
 
 
 def adb_host(*args, timeout=60):
-    """主机端 adb 子命令（reverse / devices 之类），不能走 shell"""
+    """主机端 adb 子命令（reverse / devices 之类），不能走 shell。
+
+    找不到 adb 时返回空字符串而不是抛异常 —— 上层（网页每 5 秒轮询一次）
+    要能优雅地显示「没装 adb」，不该刷一屏堆栈。"""
+    if not _adb_available():
+        return ""
     try:
-        p = subprocess.run([ADB] + list(args),
+        p = subprocess.run(_adb_cmd(args),
                            capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return "[timeout]"
+    except (FileNotFoundError, OSError):
+        return ""
     return (p.stdout + p.stderr).decode("utf-8", "replace").strip()
 
 
@@ -449,6 +606,14 @@ def ensure_cert_smart(force=False, host="127.0.0.1", port=PORT):
         if ok:
             return True, why
 
+    # 先确认有可用设备，否则后面的 push / mount 全是白跑
+    if not _adb_available():
+        return False, ("电脑上没找到可用的 adb —— 装 Android Platform Tools，"
+                       "或设置环境变量 ADB 指向 adb.exe")
+    ready = [d for d in list_devices() if d["state"] == "device"]
+    if not ready:
+        return False, "没有已授权的设备，先插线并在手机上允许 USB 调试"
+
     if not port_alive(host, port):
         return False, ("Burp 没有在 %s:%d 监听 —— 先在 Burp 里 "
                        "Proxy -> Proxy settings -> 添加 127.0.0.1:%d 监听器"
@@ -741,13 +906,64 @@ def cmd_cert(args):
     return 1
 
 
+def cmd_dev(args):
+    act = getattr(args, "action", "list") or "list"
+
+    if act == "list":
+        devs = list_devices()
+        if not devs:
+            print("[!] 没有已连接的设备")
+            return 1
+        print("%-26s %-14s %-22s %s" % ("序列号", "状态", "型号", "当前目标"))
+        for d in devs:
+            mark = "←" if (TARGET_SERIAL and d["serial"] == TARGET_SERIAL) else ""
+            print("%-26s %-14s %-22s %s"
+                  % (d["serial"], d["state"], d["model"] or "-", mark))
+        if not TARGET_SERIAL:
+            ready = [d for d in devs if d["state"] == "device"]
+            if len(ready) == 1:
+                print("\n[i] 只有一台在线，会自动使用 %s" % ready[0]["serial"])
+            elif len(ready) > 1:
+                print("\n[!] 有多台在线，请指定：python proxyctl.py dev use <序列号>")
+        return 0
+
+    if act == "use":
+        serial = getattr(args, "serial", None)
+        if not serial:
+            print("[!] 用法：python proxyctl.py dev use <序列号>")
+            print("    先用 dev list 看有哪些")
+            return 1
+        devs = list_devices()
+        hit = [d for d in devs if d["serial"] == serial]
+        if not hit:
+            print("[!] 没有找到序列号为 %s 的设备" % serial)
+            print("    当前在线：%s" % (", ".join(d["serial"] for d in devs) or "无"))
+            return 1
+        if hit[0]["state"] != "device":
+            print("[!] %s 当前状态是 %s，不能操作" % (serial, hit[0]["state"]))
+            return 1
+        set_target(serial)
+        print("[+] 已切换到 %s (%s)" % (serial, hit[0]["model"] or "未知型号"))
+        return 0
+    return 1
+
+
 def cmd_doctor(args):
     """逐层排查：设备 -> 提权 -> iptables -> nat 表 -> 环境"""
     print("=== 1. 设备 ===")
-    devs = adb_host("devices")
-    print("  " + devs.replace("\n", "  "))
-    if "\tdevice" not in devs:
+    devs = list_devices()
+    if not devs:
         print("[!] 没有可用设备，先插线、开 USB 调试")
+        return 1
+    for d in devs:
+        mark = " <- 当前目标" if (TARGET_SERIAL and d["serial"] == TARGET_SERIAL) else ""
+        print("  %-24s %-14s %s%s" % (d["serial"], d["state"], d["model"], mark))
+    ready = [d for d in devs if d["state"] == "device"]
+    if not ready:
+        print("[!] 设备未授权，看手机屏幕点「允许 USB 调试」")
+        return 1
+    if len(ready) > 1 and not TARGET_SERIAL:
+        print("[!] 有多台设备在线，请先选择：python proxyctl.py dev use <serial>")
         return 1
 
     print("\n=== 2. 系统 ===")
@@ -857,6 +1073,13 @@ def main():
     p_cert.add_argument("--force", action="store_true",
                         help="配合 install：就算已装过也重新导一遍")
     p_cert.set_defaults(func=cmd_cert)
+
+    p_dev = sub.add_parser("dev", help="多设备时选择要操作哪一台")
+    p_dev.add_argument("action", nargs="?", default="list",
+                       choices=["list", "use"])
+    p_dev.add_argument("serial", nargs="?", default=None,
+                       help="配合 use：设备序列号（dev list 里能看到）")
+    p_dev.set_defaults(func=cmd_dev)
 
     p_list = sub.add_parser("list", help="查看当前谁在走代理")
     p_list.set_defaults(func=cmd_list)

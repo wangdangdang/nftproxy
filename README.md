@@ -35,9 +35,30 @@ python proxyctl.py clear
 
 ## 前置条件
 
-1. 手机 USB 连接、adb 已授权、有 root（脚本用 `/data/local/tmp/.cch` 提权）
-2. Burp 的 Proxy Listener 勾上 **Support invisible proxying**
-3. 手机**系统代理保持关闭**——否则请求走两条路
+1. **adb 已内置** —— 项目自带 `adb.exe` + 两个配套 DLL，不用另外装
+2. 手机 USB 连接、adb 已授权、有 root（脚本用 `/data/local/tmp/.cch` 提权）
+3. Burp 的 Proxy Listener 勾上 **Support invisible proxying**
+4. 手机**系统代理保持关闭**——否则请求走两条路
+5. 想看中文应用名的话，装个 **aapt**（Android SDK build-tools 里），
+   或用环境变量 `AAPT` 指过去；没有就只显示包名，不影响抓包
+
+### 多台设备怎么选
+
+同时插了多台手机时，adb 会拒绝执行并报 `more than one device`。本工具的处理：
+
+- **只插一台**：自动使用，无需操作
+- **插了多台**：网页顶栏会出现设备下拉框，选一台即可；选完所有操作都作用于那一台
+- **命令行**：
+
+```bash
+python proxyctl.py dev list              # 看有哪些设备在线
+python proxyctl.py dev use <序列号>       # 指定操作哪一台
+```
+
+也可以用环境变量直接指定：`set ADB_SERIAL=<序列号>`
+
+> 页面会明确区分三种情况：没装 adb、设备没授权、设备已连接但有多台待选，
+> 不会只甩一句「未连接」。
 
 ## proxyweb.py 界面
 
@@ -75,6 +96,7 @@ aapt 自动从 `Android/Sdk/build-tools/` 挑最高版本，也可用环境变�
 | `cert install` | **一键安装证书**：从 8080 下载 Burp CA，转格式并挂载 |
 | `cert status/on/off` | 证书挂载：查看 / 挂载 / 卸载 |
 | `cert auto [--off]` | 配置开机自动挂载（写 `/data/adb/service.d/99-cacerts.sh`） |
+| `dev list` / `dev use <序列号>` | 多设备时选择操作哪一台 |
 | `doctor` | 诊断：定位 iptables 加不上的原因 |
 
 ### 证书挂载

@@ -18,6 +18,7 @@ import os
 import queue
 import re
 import subprocess
+import sys
 import threading
 import webbrowser
 import zipfile
@@ -177,12 +178,38 @@ def list_third_party():
 
 
 def get_state():
+    # 先看电脑上有没有 adb —— 没有的话后面每一步都会失败，早返回早省事
+    if not core._adb_available():
+        return {"device": False, "apps": [], "rules": [],
+                "reverse": False, "localnet": "?",
+                "error": "adb_missing", "devices": [],
+                "hint": "电脑上没找到 adb。装 Android Platform Tools，"
+                        "或把 adb.exe 所在目录加进 PATH；"
+                        "也可以在启动前设置环境变量 ADB 指向 adb.exe"}
+
+    devs = core.list_devices()
+    ready = [d for d in devs if d["state"] == "device"]
+
+    # 多设备且用户还没选：先把设备列表给他，不往下走
+    if len(ready) > 1 and not core.TARGET_SERIAL:
+        return {"device": False, "apps": [], "rules": [],
+                "reverse": False, "localnet": "?",
+                "error": "need_choice", "devices": devs,
+                "target": "",
+                "hint": "检测到 %d 台设备，请在上面选择要操作哪一台" % len(ready)}
+
+    # 只连了一台又没手动选，自动认它
+    if len(ready) == 1 and not core.TARGET_SERIAL:
+        core.set_target(ready[0]["serial"])
+
     with LOCK:
-        devs = core.adb_host("devices")
-        dev_ok = "\tdevice" in devs
-        if not dev_ok:
+        if not ready:
+            bad = [d for d in devs if d["state"] != "device"]
+            hint = ("设备已连接但未授权 —— 看手机屏幕点「允许 USB 调试」"
+                    if bad else "没有已连接的设备，检查 USB 线并打开 USB 调试")
             return {"device": False, "apps": [], "rules": [],
-                    "reverse": False, "localnet": "?"}
+                    "reverse": False, "localnet": "?",
+                    "error": "no_device", "devices": devs, "hint": hint}
         apps = list_third_party()
         rules = core.list_rules()
         rev = core.adb_host("reverse", "--list")
@@ -205,7 +232,19 @@ def get_state():
     cert_on = "cacerts" in core.root("grep cacerts /proc/mounts 2>/dev/null")
     return {"device": True, "apps": apps, "rules": rules,
             "reverse": ("tcp:%d" % core.PORT) in rev, "localnet": net,
-            "root": mode or "", "cert": cert_on}
+            "root": mode or "", "cert": cert_on,
+            "devices": devs, "target": core.TARGET_SERIAL or ""}
+
+
+def do_device(serial):
+    """切换目标设备。serial 为空表示取消指定（回到自动）。"""
+    with LOCK:
+        core.set_target(serial or None)
+    # 换了设备，应用名缓存要重新按新机器来
+    with LABEL_LOCK:
+        LABELS.clear()
+    _label_seen.clear()
+    return {"ok": True, "target": core.TARGET_SERIAL or ""}
 
 
 def do_add(pkgs):
@@ -298,6 +337,19 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self):
+        # 页面每 5 秒轮询一次 /api/state，任何未预料的异常都会刷一屏堆栈。
+        # 统一兜住，转成 JSON 错误让前端显示，控制台保持干净。
+        try:
+            self._route_get()
+        except Exception as e:
+            sys.stderr.write("[!] %s 处理失败: %s\n" % (self.path, e))
+            try:
+                self._send(json.dumps(
+                    {"ok": False, "error": "exception", "hint": str(e)}))
+            except Exception:
+                pass
+
+    def _route_get(self):
         if self.path in ("/", "/index.html"):
             self._send(HTML, "text/html")
         elif self.path == "/api/state":
@@ -306,6 +358,17 @@ class Handler(BaseHTTPRequestHandler):
             self._send(json.dumps({"error": "not found"}))
 
     def do_POST(self):
+        try:
+            self._route_post()
+        except Exception as e:
+            sys.stderr.write("[!] %s 处理失败: %s\n" % (self.path, e))
+            try:
+                self._send(json.dumps(
+                    {"ok": False, "error": "exception", "hint": str(e)}))
+            except Exception:
+                pass
+
+    def _route_post(self):
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length) if length else b"{}"
         try:
@@ -324,6 +387,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(json.dumps(do_fix()))
         elif self.path == "/api/root":
             self._send(json.dumps(do_root()))
+        elif self.path == "/api/device":
+            self._send(json.dumps(do_device(data.get("serial") or "")))
         elif self.path == "/api/cert_on":
             self._send(json.dumps(do_cert("on")))
         elif self.path == "/api/cert_off":
@@ -385,9 +450,16 @@ HTML = """<!DOCTYPE html>
        color:var(--dim);white-space:pre-wrap}
   .filter{width:100%;background:#12151b;border:1px solid var(--line);color:var(--text);
           padding:6px 10px;border-radius:6px;margin:8px 12px;width:calc(100% - 24px)}
+  .devsel{background:#12151b;border:1px solid var(--line);color:var(--text);
+          padding:5px 8px;border-radius:7px;font-size:13px;max-width:260px;
+          font-family:Consolas,monospace}
+  .devsel:hover{border-color:var(--accent)}
+  .banner{margin:0 20px;padding:10px 14px;border-radius:8px;font-size:13px;
+          background:rgba(217,154,43,.12);color:#e0b45c;border:1px solid #4a3a1c}
 </style></head><body>
 <header>
   <h1>透明代理控制台</h1>
+  <select id="dev-sel" class="devsel" onchange="pickDevice(this.value)" title="选择要操作的设备"></select>
   <span id="t-dev" class="tag">设备: …</span>
   <span id="t-root" class="tag">root: …</span>
   <span id="t-cert" class="tag">证书: …</span>
@@ -400,6 +472,7 @@ HTML = """<!DOCTYPE html>
   <button class="primary" onclick="certInstall()" title="检测不到证书时自动从 Burp 下载，转成 Android 需要的格式并挂载">一键安装证书</button>
   <button onclick="certOff()">卸载证书</button>
 </header>
+<div id="banner" class="banner" style="display:none"></div>
 
 <main>
   <section>
@@ -445,9 +518,25 @@ function log(s){
 async function load(){
   const r = await fetch('/api/state');
   STATE = await r.json();
+  renderDevices();
   const dev = document.getElementById('t-dev');
-  dev.textContent = "设备: " + (STATE.device ? "已连接" : "未连接");
-  dev.className = "tag " + (STATE.device ? "ok" : "bad");
+  if (STATE.error === 'adb_missing') {
+    dev.textContent = "设备: 未装 adb";
+    dev.className = "tag bad";
+    showBanner(STATE.hint, 'adb_missing');
+  } else if (STATE.error === 'need_choice') {
+    dev.textContent = "设备: 待选择";
+    dev.className = "tag bad";
+    showBanner(STATE.hint, 'need_choice');
+  } else if (STATE.error === 'no_device') {
+    dev.textContent = "设备: 未连接";
+    dev.className = "tag bad";
+    showBanner(STATE.hint, 'no_device');
+  } else {
+    dev.textContent = "设备: " + (STATE.device ? "已连接" : "未连接");
+    dev.className = "tag " + (STATE.device ? "ok" : "bad");
+    showBanner('', '');
+  }
   const rev = document.getElementById('t-rev');
   rev.textContent = "reverse: " + (STATE.reverse ? "ok" : "缺失");
   rev.className = "tag " + (STATE.reverse ? "ok" : "bad");
@@ -457,6 +546,57 @@ async function load(){
   ce.className = "tag " + (STATE.cert ? "ok" : "bad");
   renderRoot();
   renderApps(); renderRules();
+}
+
+// 设备下拉框：只有一台时收起，多余的设备才需要用户动手选
+let _devSig = '';
+function renderDevices(){
+  const sel = document.getElementById('dev-sel');
+  if (!sel) return;
+  const list = STATE.devices || [];
+  const target = STATE.target || '';
+  const sig = JSON.stringify(list.map(d => [d.serial, d.state])) + '|' + target;
+  if (sig === _devSig) return;
+  _devSig = sig;
+
+  sel.innerHTML = '';
+  if (!list.length) {
+    sel.style.display = 'none';
+    return;
+  }
+  sel.style.display = '';
+  list.forEach(d => {
+    const o = document.createElement('option');
+    o.value = d.serial;
+    const tag = d.state === 'device' ? (d.model || d.serial) : (d.serial + '（' + d.state + '）');
+    o.textContent = tag;
+    if (d.serial === target) o.selected = true;
+    sel.appendChild(o);
+  });
+}
+
+async function pickDevice(serial){
+  log("[*] 切换设备: " + serial);
+  const r = await post('/api/device', {serial: serial});
+  _devSig = '';           // 强制重画下拉框
+  log(r.ok ? "[+] 已切换到 " + serial : "[!] 切换失败");
+  await load();
+}
+
+// 环境有问题时在页面顶部挂一条提示，只在内容变化时更新，避免每 5 秒刷一遍
+let _bannerKey = '';
+function showBanner(text, key){
+  const el = document.getElementById('banner');
+  if (!el) return;
+  if (!text) {
+    el.style.display = 'none';
+    _bannerKey = '';
+    return;
+  }
+  if (_bannerKey === key + text) return;
+  _bannerKey = key + text;
+  el.textContent = text;
+  el.style.display = 'block';
 }
 
 function renderRoot(){
