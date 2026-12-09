@@ -1,4 +1,4 @@
-# proxy-console —— 透明代理控制台
+# proxy-console —— APP抓包工具
 
 配合 Burp 的 invisible proxying，按**包名**把指定 App 的流量劫持到本机 8080。
 不用再手写 uid、不用记 iptables 语法。
