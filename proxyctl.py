@@ -1,0 +1,689 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+proxyctl.py —— 按「包名」管理透明代理，不用再手写 uid 和 iptables
+
+    python proxyctl.py list                     # 看当前谁在走代理
+    python proxyctl.py add com.yueme.itv        # 让小翼管家走 Burp
+    python proxyctl.py add com.xxx --udp        # 顺带把 UDP 443 也转了（逼 QUIC 回退 TCP）
+    python proxyctl.py del com.yueme.itv        # 撤掉
+    python proxyctl.py clear                    # 清空所有转发规则
+    python proxyctl.py fix                      # 修复 adb reverse / route_localnet
+
+原理：iptables 用 -m owner --uid-owner <uid> 匹配，一个 App 的所有进程共享 uid，
+      所以按包名查一次 uid 就能精确圈住它，别的 App 不受影响。
+
+前提：Burp 的 Proxy Listener 要勾 "Support invisible proxying"，
+      手机系统代理保持关闭（否则双份代理）。
+"""
+import argparse
+import base64
+import os
+import re
+import subprocess
+import sys
+import time
+
+ADB = os.environ.get("ADB", "adb")
+CCH = "/data/local/tmp/.cch"
+PORT = 8080
+
+# 提权方式：None=没探测，"shell"=adb shell 本身已是 root，"cch"=走 /data/local/tmp/.cch
+ROOT_MODE = None
+
+# 普通 root：Magisk/KernelSU 环境下把 adbd 拉成 root，之后 adb shell 直接 uid=0。
+# 用 pidof adbd 代替 $(ps -A | grep ... | awk '{print $2}')，是为了整条命令里
+# 不出现单引号——adb shell 传参时单引号容易被 Windows 这边吃掉。
+ADB_ROOT_CMDS = (
+    "resetprop ro.debuggable 1;"
+    "resetprop service.adb.root 1;"
+    "setenforce 0;"
+    "kill -9 $(pidof adbd)"
+)
+
+TCP_PORTS = (80, 443, 8080)
+UDP_PORTS = (443,)
+
+# 系统证书目录：把带 Burp CA 的副本 bind mount 进去，App 才认
+CACERT_SRC = "/data/adb/cacerts"
+CACERT_ALT = "/data/local/tmp/sysca"
+CACERT_DST = "/system/etc/security/cacerts"
+CACERT_BOOT = "/data/adb/service.d/99-cacerts.sh"
+
+# 项目内的证书目录（相对本文件），把 .der/.pem/.crt/.0 丢进去就会被推上手机
+HERE = os.path.dirname(os.path.abspath(__file__))
+CERT_DIR = os.path.join(HERE, "certs")
+
+
+# ---------------- adb 封装 ----------------
+def adb_shell(cmd, timeout=60):
+    """整个命令作为单个 argv 传，避免 Windows 下被二次拆引号"""
+    try:
+        p = subprocess.run([ADB, "shell", cmd],
+                           capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return "[timeout]"
+    except FileNotFoundError:
+        print("[!] 找不到 adb，设置环境变量 ADB 指向 adb.exe")
+        sys.exit(1)
+    return (p.stdout + p.stderr).decode("utf-8", "replace").strip()
+
+
+def adb_host(*args, timeout=60):
+    """主机端 adb 子命令（reverse / devices 之类），不能走 shell"""
+    try:
+        p = subprocess.run([ADB] + list(args),
+                           capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return "[timeout]"
+    return (p.stdout + p.stderr).decode("utf-8", "replace").strip()
+
+
+def _is_root(timeout=15):
+    return "uid=0" in adb_shell("id", timeout=timeout)
+
+
+def detect_root_mode(recheck=False):
+    """只判断现在哪条路能用，不改设备状态"""
+    global ROOT_MODE
+    if ROOT_MODE and not recheck:
+        return ROOT_MODE
+    if _is_root():
+        ROOT_MODE = "shell"
+    elif "uid=0" in adb_shell("%s id" % CCH, timeout=15):
+        ROOT_MODE = "cch"
+    else:
+        ROOT_MODE = None
+    return ROOT_MODE
+
+
+def _wait_back(tries=15):
+    """kill adbd 之后 adb 会掉线，等它回来"""
+    for _ in range(tries):
+        time.sleep(2)
+        if adb_shell("echo ok", timeout=8).strip() == "ok":
+            return True
+    return False
+
+
+def setup_root(verbose=True):
+    """主动提权，返回方式：already / adb_root / su / cch / None"""
+    global ROOT_MODE
+    if _is_root():
+        ROOT_MODE = "shell"
+        return "already"
+
+    # 1) adb root —— userdebug 或已置 service.adb.root 的设备直接生效
+    out = adb_host("root")
+    if verbose:
+        print("[*] adb root -> %s" % (out.replace("\n", " ")[:100] or "无输出"))
+    if "restarting adbd as root" in out or "already running as root" in out:
+        _wait_back()
+        if _is_root():
+            ROOT_MODE = "shell"
+            return "adb_root"
+
+    # 2) su 里跑 resetprop + kill adbd
+    out = adb_shell('su -c "%s"' % ADB_ROOT_CMDS, timeout=40)
+    if verbose:
+        print("[*] su resetprop -> %s" % (out.replace("\n", " ")[:100] or "无输出"))
+    _wait_back()
+    if _is_root():
+        ROOT_MODE = "shell"
+        return "su"
+
+    # 3) 退回 .cch
+    if "uid=0" in adb_shell("%s id" % CCH, timeout=15):
+        ROOT_MODE = "cch"
+        return "cch"
+    return None
+
+
+def root(cmd, timeout=60):
+    """提权执行：内部脚本不能再出现双引号"""
+    if ROOT_MODE is None:
+        detect_root_mode()
+    if ROOT_MODE == "shell":
+        return adb_shell(cmd, timeout=timeout)
+    return adb_shell('%s sh -c "%s"' % (CCH, cmd), timeout=timeout)
+
+
+# ---------------- 包名 <-> uid ----------------
+def get_uid(pkg):
+    out = adb_shell("dumpsys package %s | grep userId" % pkg)
+    m = re.search(r"userId=(\d+)", out)
+    return int(m.group(1)) if m else None
+
+
+def uid_map():
+    """uid -> [包名]，一个 uid 可能挂多个包（共享 uid）"""
+    out = adb_shell("pm list packages -U")
+    mp = {}
+    for line in out.splitlines():
+        m = re.match(r"package:(\S+)\s+uid:(\d+)", line.strip())
+        if m:
+            mp.setdefault(int(m.group(2)), []).append(m.group(1))
+    return mp
+
+
+# ---------------- 规则 ----------------
+def rule_spec(uid, proto, dport=None):
+    """dport=None 表示该 App 的所有端口。
+    全端口时排除回环，否则 App 连自己进程/本地服务也会被劫持。"""
+    base = "-p %s -m owner --uid-owner %d" % (proto, uid)
+    if dport:
+        base += " -m %s --dport %d" % (proto, dport)
+    else:
+        base += " ! -d 127.0.0.0/8"
+    return base + " -j REDIRECT --to-ports %d" % PORT
+
+
+def add_one(uid, proto, dport):
+    spec = rule_spec(uid, proto, dport)
+    # -C 先查，有就不重复加
+    out = root("iptables -t nat -C OUTPUT %s 2>/dev/null || "
+               "iptables -t nat -A OUTPUT %s; echo RC=$?" % (spec, spec))
+    return "RC=0" in out
+
+
+def del_one(uid, proto, dport):
+    spec = rule_spec(uid, proto, dport)
+    # 循环删，直到 -D 失败（可能有多条重复）
+    root("i=0; while iptables -t nat -D OUTPUT %s 2>/dev/null; do "
+         "i=$((i+1)); [ $i -ge 20 ] && break; done" % spec)
+
+
+def list_rules():
+    out = root("iptables -t nat -L OUTPUT -n -v")
+    rows = []
+    for line in out.splitlines():
+        m = re.search(r"^\s*(\d+)\s+(\d+)\s+REDIRECT\s+(\w+)", line)
+        if not m:
+            continue
+        uid_m = re.search(r"UID match (\d+)", line)
+        if not uid_m:
+            continue
+        dpt_m = re.search(r"dpt:(\d+)", line)
+        rows.append({
+            "pkts": int(m.group(1)),
+            "bytes": int(m.group(2)),
+            "proto": m.group(3),
+            "uid": int(uid_m.group(1)),
+            "dport": int(dpt_m.group(1)) if dpt_m else 0,   # 0 = 全端口
+        })
+    return rows
+
+
+# ---------------- 环境修复 ----------------
+def ensure_reverse():
+    cur = adb_host("reverse", "--list")
+    if "tcp:%d" % PORT in cur:
+        return True
+    out = adb_host("reverse", "tcp:%d" % PORT, "tcp:%d" % PORT)
+    return "error" not in out.lower()
+
+
+def ensure_localnet():
+    root("echo 1 > /proc/sys/net/ipv4/conf/all/route_localnet")
+
+
+# ---------------- 子命令 ----------------
+def _tcp_targets(args):
+    """全端口 / 指定端口 / 默认三个端口"""
+    if getattr(args, "all_ports", False):
+        return [None]
+    ports = getattr(args, "ports", None)
+    if ports:
+        return [int(p) for p in str(ports).split(",") if p.strip()]
+    return list(TCP_PORTS)
+
+
+def cmd_add(args):
+    uid = get_uid(args.pkg)
+    if uid is None:
+        print("[!] 没查到 %s 的 uid，确认包名和是否已安装" % args.pkg)
+        return 1
+
+    ensure_localnet()
+    ok_rev = ensure_reverse()
+
+    cnt = 0
+    for dport in _tcp_targets(args):
+        if add_one(uid, "tcp", dport):
+            cnt += 1
+    if args.udp:
+        for dport in UDP_PORTS:
+            if add_one(uid, "udp", dport):
+                cnt += 1
+
+    scope = "全部 TCP 端口（除回环）" if getattr(args, "all_ports", False) \
+        else "端口 " + ",".join(str(d) for d in _tcp_targets(args))
+    print("[+] %s  uid=%d  已加 %d 条转发规则 -> 127.0.0.1:%d"
+          % (args.pkg, uid, cnt, PORT))
+    print("[i] 覆盖范围: %s" % scope)
+    if not ok_rev:
+        print("[!] adb reverse 没建起来，试 python proxyctl.py fix")
+    print("[i] 证书假定已就绪；没装过的话跑一次 fix 或 cert on")
+    print("[i] 记得 Burp 勾上 invisible proxying；App 需要重启才能在已建立的连接上生效")
+    return 0
+
+
+def cmd_del(args):
+    uid = get_uid(args.pkg)
+    if uid is None:
+        print("[!] 没查到 %s 的 uid" % args.pkg)
+        return 1
+    # 指定端口和全端口两种形式都清一遍，避免残留
+    for dport in list(TCP_PORTS) + [None]:
+        del_one(uid, "tcp", dport)
+    for dport in list(UDP_PORTS) + [None]:
+        del_one(uid, "udp", dport)
+    print("[-] %s (uid=%d) 的转发规则已清除" % (args.pkg, uid))
+    return 0
+
+
+def cmd_clear(args):
+    root("iptables -t nat -F OUTPUT")
+    print("[-] nat OUTPUT 已清空（所有 App 恢复直连）")
+    return 0
+
+
+def cmd_fix(args):
+    ensure_localnet()
+    ok = ensure_reverse()
+    print("[+] route_localnet=1")
+    print("[+] adb reverse %s" % ("ok" if ok else "失败"))
+
+    if getattr(args, "cert", True):
+        cok = ensure_cert()
+        print("[%s] 证书 %s" % ("+" if cok else "!", "就绪" if cok else "未就绪"))
+    else:
+        print("[i] 已跳过证书检查（--no-cert）")
+    return 0 if ok else 1
+
+
+def cmd_root(args):
+    if args.check:
+        mode = detect_root_mode(recheck=True)
+        label = {"shell": "adb shell 已经是 root", "cch": ".cch 提权包装"}.get(mode, "未取得 root")
+        print("[i] 当前提权方式: %s" % label)
+        return 0 if mode else 1
+
+    mode = setup_root()
+    names = {"already": "本来就是 root", "adb_root": "adb root",
+             "su": "su + resetprop 四条命令", "cch": ".cch 兜底"}
+    if mode:
+        print("[+] 提权就绪: %s" % names.get(mode, mode))
+        ident = adb_shell("id").split("context=")[0].strip()
+        print("[i] adb shell id: %s" % ident)
+        return 0
+    print("[!] 提权失败：adb root 不支持、没有 su，.cch 也不可用")
+    return 1
+
+
+def cert_files_local():
+    """项目 certs/ 目录下的证书文件"""
+    if not os.path.isdir(CERT_DIR):
+        return []
+    out = []
+    for f in sorted(os.listdir(CERT_DIR)):
+        if f.lower().endswith((".der", ".pem", ".crt", ".cer", ".0")):
+            out.append(os.path.join(CERT_DIR, f))
+    return out
+
+
+def _cert_hash_name(path):
+    """算出 Android 认的 <subject_hash_old>.0 文件名；已经是这个名字就直接用"""
+    base = os.path.basename(path)
+    if re.match(r"^[0-9a-f]{8}\.0$", base):
+        return base
+    for inform in ("DER", "PEM"):
+        try:
+            r = subprocess.run(
+                ["openssl", "x509", "-inform", inform, "-in", path,
+                 "-noout", "-subject_hash_old"],
+                capture_output=True, timeout=20)
+            h = r.stdout.decode("utf-8", "replace").strip()
+            if re.match(r"^[0-9a-f]{8}$", h):
+                return h + ".0"
+        except Exception:
+            continue
+    return None
+
+
+def push_local_certs():
+    """把项目 certs/ 里的证书推到手机的自定义证书目录，按 hash 命名 + 打 SELinux 标签"""
+    files = cert_files_local()
+    if not files:
+        return 0
+    root("mkdir -p %s" % CACERT_SRC)
+    n = 0
+    for f in files:
+        name = _cert_hash_name(f)
+        if not name:
+            print("[!] %s 算不出 hash，跳过（装个 openssl 或者直接放 <hash>.0）"
+                  % os.path.basename(f))
+            continue
+        dst = "%s/%s" % (CACERT_SRC, name)
+        tmp = "/data/local/tmp/_ca_%s" % name
+        # adb push 是以 shell 身份写的，写不进 /data/adb，所以先落 /data/local/tmp 再 root 拷过去
+        adb_host("push", f, tmp)
+        got = root("ls %s 2>/dev/null | wc -l" % tmp).strip()
+        if got != "1":
+            print("[!] %s 推送失败，跳过" % os.path.basename(f))
+            continue
+        root("cp -f %s %s; chmod 644 %s; chown root:root %s; "
+             "chcon u:object_r:system_file:s0 %s 2>/dev/null"
+             % (tmp, dst, dst, dst, dst))
+        root("rm -f %s" % tmp)
+        n += 1
+    return n
+
+
+def ca_src():
+    """挑一个可用的自定义证书源目录。
+    /data/adb/cacerts 是 Magisk 时代的约定；这台机器没有 Magisk，
+    实际的证书堆在 /data/local/tmp/sysca 里，所以按文件数取多的那个。"""
+    best, best_n = CACERT_SRC, -1
+    for d in (CACERT_SRC, CACERT_ALT):
+        n = root("ls %s 2>/dev/null | wc -l" % d).strip()
+        n = int(n) if n.isdigit() else 0
+        if n > best_n:
+            best, best_n = d, n
+    return best, max(best_n, 0)
+
+
+def _cert_state():
+    mnt = "cacerts" in root("grep cacerts /proc/mounts 2>/dev/null")
+    sdir, s = ca_src()
+    d = root("ls %s 2>/dev/null | wc -l" % CACERT_DST).strip()
+    auto = root("ls %s 2>/dev/null" % CACERT_BOOT).strip()
+    return (mnt,
+            s,
+            int(d) if d.isdigit() else 0,
+            "99-cacerts" in auto)
+
+
+def cert_present():
+    """系统里是否已经有自定义 CA。不同环境装证书的方式不一样：
+    Magisk 模块、手工塞、bind mount、或者压根不需要。
+    判断依据是「自定义源里的文件是否都出现在系统目录」，不写死具体 hash。"""
+    if "cacerts" in root("grep cacerts /proc/mounts 2>/dev/null"):
+        return True, "已挂载"
+    sdir, _ = ca_src()
+    src = set(root("ls %s 2>/dev/null" % sdir).split())
+    if src:
+        dst = set(root("ls %s 2>/dev/null" % CACERT_DST).split())
+        if src.issubset(dst):
+            return True, "证书已在系统目录（非挂载方式）"
+    return False, ""
+
+
+def app_target_sdk(pkg):
+    """targetSdk < 24 的 App 认用户证书，不一定需要系统证书"""
+    out = adb_shell("dumpsys package %s | grep -m1 targetSdk" % pkg)
+    m = re.search(r"targetSdk=(\d+)", out)
+    return int(m.group(1)) if m else None
+
+
+def ensure_cert(force=False):
+    """确保证书可用，返回是否成功。force=True 时不管现状直接挂"""
+    if not force:
+        ok, why = cert_present()
+        if ok:
+            return True
+    mnt, src, dst, _ = _cert_state()
+    if mnt:
+        return True
+
+    # 1) 准备底包：系统 CA 的完整副本（没有就更一份）
+    n = root("ls %s 2>/dev/null | wc -l" % CACERT_SRC).strip()
+    n = int(n) if n.isdigit() else 0
+    if n == 0:
+        root("mkdir -p %s && cp -a %s/. %s/" % (CACERT_SRC, CACERT_DST, CACERT_SRC))
+
+    # 2) 把项目 certs/ 里的证书推上去（有就推，重复推也没关系）
+    added = push_local_certs()
+
+    # 3) 目录整体的权限与标签
+    root("chmod 755 %s; chown -R root:root %s; "
+         "chcon -R u:object_r:system_file:s0 %s 2>/dev/null"
+         % (CACERT_SRC, CACERT_SRC, CACERT_SRC))
+
+    # 4) 挂进系统目录
+    root("mount --bind %s %s 2>/dev/null" % (CACERT_SRC, CACERT_DST))
+    mnt, _, _, _ = _cert_state()
+    if added:
+        print("[i] 从项目 certs/ 推了 %d 个证书" % added)
+    return mnt
+
+
+def cmd_cert(args):
+    act = getattr(args, "action", None) or "status"
+    mnt, src, dst, auto = _cert_state()
+
+    if act == "status":
+        ok, why = cert_present()
+        print("证书状态 : %s" % (why if ok else "未安装"))
+        print("挂载状态 : %s" % ("已挂载" if mnt else "未挂载"))
+        print("自定义源 : %s  (%d 个)" % (ca_src()[0], src))
+        print("系统目录 : %s  (%d 个)" % (CACERT_DST, dst))
+        print("开机自启 : %s" % ("已配置" if auto else "未配置"))
+        # Android 只认 <subject_hash_old>.0，名字不对等于没装
+        bad = root("ls %s 2>/dev/null | grep -vE '^[0-9a-f]{8}\\.0$' | wc -l"
+                   % ca_src()[0]).strip()
+        if bad.isdigit() and int(bad) > 0:
+            print("[!] 有 %s 个文件名不符合 <8位hash>.0，系统不会加载" % bad)
+            print("    用 cert fix 自动改名（需要电脑上有 openssl）")
+        return 0
+
+    if act == "on":
+        if mnt:
+            print("[i] 已经挂着了，不用重复挂")
+            return 0
+        before = dst
+        if not ensure_cert():
+            print("[!] 挂载失败，检查 SELinux 或 /data/adb/cacerts")
+            return 1
+        _, _, dst2, _ = _cert_state()
+        print("[+] 挂载成功：%s 现在 %d 个（原来 %d）" % (CACERT_DST, dst2, before))
+        return 0
+
+    if act == "off":
+        out = root("umount %s 2>&1; echo RC=$?" % CACERT_DST)
+        print("[-] 已卸载" if "RC=0" in out else "[!] 卸载失败: %s" % out)
+        return 0
+
+    if act == "fix":
+        csdir = ca_src()[0]
+        out = root("ls %s 2>/dev/null" % csdir)
+        bad = [f for f in out.split() if not re.match(r"^[0-9a-f]{8}\.0$", f)]
+        if not bad:
+            print("[+] 文件名都规范，无需处理")
+            return 0
+        tmpdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tmp")
+        os.makedirs(tmpdir, exist_ok=True)
+        local = os.path.join(tmpdir, "_cert_tmp.cer")
+        for f in bad:
+            root("cp %s/%s /sdcard/Download/_cert_tmp.cer 2>/dev/null" % (csdir, f))
+            adb_host("pull", "/sdcard/Download/_cert_tmp.cer", local)
+            h = ""
+            for inform in ("PEM", "DER"):
+                try:
+                    r = subprocess.run(
+                        ["openssl", "x509", "-inform", inform, "-in", local,
+                         "-noout", "-subject_hash_old"],
+                        capture_output=True, timeout=20)
+                    cand = r.stdout.decode("utf-8", "replace").strip()
+                    if re.match(r"^[0-9a-f]{8}$", cand):
+                        h = cand
+                        break
+                except Exception:
+                    continue
+            if not h:
+                print("[!] %s 解析不出 hash，跳过" % f)
+                continue
+            newn = h + ".0"
+            root("cp %s/%s %s/%s; chmod 644 %s/%s; "
+                 "chcon u:object_r:system_security_cacerts_file:s0 %s/%s 2>/dev/null; "
+                 "rm -f %s/%s"
+                 % (csdir, f, csdir, newn, csdir, newn,
+                    csdir, newn, csdir, f))
+            print("[+] %s -> %s" % (f, newn))
+        print("[i] 已挂载的话立即生效，否则跑一次 cert on")
+        return 0
+
+    if act == "auto":
+        if getattr(args, "off", False):
+            root("rm -f %s" % CACERT_BOOT)
+            print("[-] 已取消开机自启")
+            return 0
+        script = (
+            "#!/system/bin/sh\n"
+            "# proxyctl 生成：开机把带 Burp CA 的证书目录挂进系统\n"
+            "sleep 15\n"
+            "mount --bind %s %s\n" % (ca_src()[0], CACERT_DST)
+        )
+        root("mkdir -p /data/adb/service.d")
+        b64 = base64.b64encode(script.encode()).decode()
+        root("echo '%s' | base64 -d > %s; chmod 755 %s" % (b64, CACERT_BOOT, CACERT_BOOT))
+        print("[+] 开机自启已写入: %s" % CACERT_BOOT)
+        print("    重启后约 15 秒生效，用 cert status 确认")
+        return 0
+
+    print("[!] 未知动作")
+    return 1
+
+
+def cmd_doctor(args):
+    """逐层排查：设备 -> 提权 -> iptables -> nat 表 -> 环境"""
+    print("=== 1. 设备 ===")
+    devs = adb_host("devices")
+    print("  " + devs.replace("\n", "  "))
+    if "\tdevice" not in devs:
+        print("[!] 没有可用设备，先插线、开 USB 调试")
+        return 1
+
+    print("\n=== 2. 系统 ===")
+    for k in ("ro.product.model", "ro.build.version.release",
+              "ro.build.type", "ro.debuggable", "ro.secure"):
+        print("  %-24s %s" % (k, adb_shell("getprop %s" % k)))
+
+    print("\n=== 3. 提权 ===")
+    print("  adb shell id : %s" % adb_shell("id"))
+    print("  su           : %s" % (adb_shell("which su") or "(无)"))
+    print("  .cch         : %s" % (adb_shell("ls /data/local/tmp/.cch 2>&1") or "(无)"))
+    mode = detect_root_mode(recheck=True)
+    print("  可用方式     : %s" % (mode or "(无)"))
+    if not mode:
+        print("\n[!] 没有任何提权手段，iptables 用不了。")
+        print("    iptables 要写内核 netfilter 表，必须 root，这是硬前提。")
+        print("    没 root 的机器上这套工具跑不起来，不是脚本的问题。")
+        return 1
+
+    print("\n=== 4. iptables ===")
+    print("  路径    : %s" % (adb_shell("which iptables") or "(无)"))
+    print("  nat 表  : %s" % root("iptables -t nat -L OUTPUT -n 2>&1 | head -2").replace("\n", " | "))
+    test = root("iptables -t nat -A OUTPUT -p tcp -m owner --uid-owner 1000 "
+                "-m tcp --dport 59999 -j REDIRECT --to-ports %d 2>&1; echo RC=$?" % PORT)
+    print("  试加规则: %s" % test.replace("\n", " "))
+    root("iptables -t nat -D OUTPUT -p tcp -m owner --uid-owner 1000 "
+         "-m tcp --dport 59999 -j REDIRECT --to-ports %d 2>/dev/null" % PORT)
+
+    print("\n=== 5. 环境 ===")
+    print("  route_localnet: %s" % root("cat /proc/sys/net/ipv4/conf/all/route_localnet"))
+    print("  adb reverse   : %s" % (adb_host("reverse", "--list").replace("\n", " ") or "(空)"))
+
+    if "RC=0" not in test:
+        print("\n[!] 规则加不进去，常见原因：")
+        print("    · 内核没编 NAT（CONFIG_IP_NF_NAT），部分精简 ROM 会砍掉")
+        print("    · iptables 是裁过的版本，不支持 -m owner")
+        print("    · 已有冲突规则，先跑一次 clear 再试")
+        return 1
+    print("\n[+] 全链路正常")
+    return 0
+
+
+def cmd_list(args):
+    rows = list_rules()
+    rev = adb_host("reverse", "--list")
+    amap = uid_map()
+
+    print("Burp 监听      127.0.0.1:%d" % PORT)
+    print("adb reverse    %s" % (rev.replace("\n", " ") or "(空)"))
+    print("route_localnet %s" % root("cat /proc/sys/net/ipv4/conf/all/route_localnet"))
+    mode = detect_root_mode()
+    print("提权方式       %s" % {"shell": "adb shell 已是 root",
+                                 "cch": ".cch 提权包装"}.get(mode, "未取得 root"))
+    print()
+
+    if not rows:
+        print("(当前没有任何转发规则)")
+        return 0
+
+    print("%-6s %-34s %-5s %-6s %10s %12s" %
+          ("UID", "包名", "协议", "端口", "包数", "字节"))
+    print("-" * 82)
+    for r in sorted(rows, key=lambda x: (x["uid"], x["proto"], x["dport"])):
+        pkgs = ",".join(amap.get(r["uid"], [])) or "?"
+        print("%-6d %-34s %-5s %-7s %10d %12d" %
+              (r["uid"], pkgs[:34], r["proto"],
+               r["dport"] if r["dport"] else "全部", r["pkts"], r["bytes"]))
+    print()
+    total = sum(r["pkts"] for r in rows)
+    if total == 0:
+        print("[i] 计数全是 0 —— 规则刚加，或者 App 还没发起新连接（重启 App 试试）")
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="按包名管理透明代理（配合 Burp invisible proxying）")
+    sub = ap.add_subparsers(dest="cmd")
+
+    p_add = sub.add_parser("add", help="让指定 App 走 Burp")
+    p_add.add_argument("pkg")
+    p_add.add_argument("--all", dest="all_ports", action="store_true",
+                       help="该 App 的所有 TCP 端口都转发（排除回环）")
+    p_add.add_argument("--ports", help="自定义端口，逗号分隔，如 80,8443,9000")
+    p_add.add_argument("--udp", action="store_true", help="同时转发 UDP 443（逼 QUIC 回退 TCP）")
+    p_add.set_defaults(func=cmd_add)
+
+    p_del = sub.add_parser("del", help="撤掉指定 App 的转发")
+    p_del.add_argument("pkg")
+    p_del.set_defaults(func=cmd_del)
+
+    p_clear = sub.add_parser("clear", help="清空所有转发规则")
+    p_clear.set_defaults(func=cmd_clear)
+
+    p_fix = sub.add_parser("fix", help="修复 adb reverse / route_localnet")
+    p_fix.add_argument("--no-cert", dest="cert", action="store_false",
+                       help="跳过证书检查（已经装过证书的环境用）")
+    p_fix.set_defaults(func=cmd_fix)
+
+    p_root = sub.add_parser("root", help="获取 root（adb root / su + resetprop）")
+    p_root.add_argument("--check", action="store_true", help="只检查当前提权方式")
+    p_root.set_defaults(func=cmd_root)
+
+    p_doc = sub.add_parser("doctor", help="诊断：定位 iptables 加不上的原因")
+    p_doc.set_defaults(func=cmd_doctor)
+
+    p_cert = sub.add_parser("cert", help="系统证书挂载（让 App 认 Burp CA）")
+    p_cert.add_argument("action", nargs="?", default="status",
+                        choices=["status", "on", "off", "auto", "fix"])
+    p_cert.add_argument("--off", action="store_true", help="配合 auto：取消开机自启")
+    p_cert.set_defaults(func=cmd_cert)
+
+    p_list = sub.add_parser("list", help="查看当前谁在走代理")
+    p_list.set_defaults(func=cmd_list)
+
+    args = ap.parse_args()
+    if not getattr(args, "func", None):
+        cmd_list(args)
+        ap.print_help()
+        return 0
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

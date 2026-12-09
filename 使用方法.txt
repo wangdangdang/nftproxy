@@ -1,0 +1,27 @@
+APP抓包前提：证书已经安装、手机已经root、电脑连接手机
+打开burp（勾选透明代理options>>edit>>request handling>>勾选Support invisible proxying），工具默认转发到8080端口
+使用方法：
+python proxyweb.py  工具打开本地8899端口
+勾选要抓包的App，选择全端口（不选择全端口只抓80、443、8080），点击加入代理。
+
+打开APP即可。
+──────────────────────────
+证书管理（新增，2026-11-25）
+──────────────────────────
+把证书文件丢进本目录的 certs/ 里就行（.der / .pem / .crt / 已经算好 hash 的 .0 都认）。
+程序会自动算出 Android 要求的 <subject_hash_old>.0 文件名，推到手机，再 bind mount 进系统目录。
+
+页面上两个按钮：
+  挂载证书 —— 推证书 + 挂载，右上角「证书」变成「已挂载」就是成功
+  卸载证书 —— 恢复手机原始的系统证书
+
+命令行等价：
+  python proxyctl.py cert status     # 看状态
+  python proxyctl.py cert on         # 挂载（会顺带推 certs/ 里的证书）
+  python proxyctl.py cert off        # 卸载
+  python proxyctl.py cert auto       # 开机自动挂载（重启后 15 秒生效）
+
+注意：
+  1. bind mount 不持久，重启手机后要重新点一次「挂载证书」（或配 cert auto）
+  2. 用户证书目录保持为空，否则有些加固会判定环境异常
+  3. 证书来源优先 /data/adb/cacerts，没有就用 /data/local/tmp/sysca，都没有就拿系统目录复制一份
