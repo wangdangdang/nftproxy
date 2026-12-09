@@ -3,6 +3,11 @@
 配合 Burp 的 invisible proxying，按**包名**把指定 App 的流量劫持到本机 8080。
 不用再手写 uid、不用记 iptables 语法。
 
+![控制台](docs/screenshots/console.png)
+
+顶栏五个状态标签一眼看清环境对不对：设备、root、证书、reverse、localnet。
+左栏勾 App，右栏看规则和**真实命中包数**——包数在涨就说明流量确实进来了。
+
 ```
 proxy-console/
 ├── proxyweb.py          ★ 网页控制台（推荐）

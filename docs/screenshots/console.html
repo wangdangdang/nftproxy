@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<title>透明代理控制台</title>
+<style>
+  :root{
+    --bg:#0f1115; --card:#171a21; --line:#262b36;
+    --text:#d7dce5; --dim:#8b95a7; --accent:#4c8dff; --ok:#2fa66a; --warn:#d99a2b;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);
+       font:14px/1.5 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
+  header{display:flex;align-items:center;gap:18px;padding:14px 20px;
+         border-bottom:1px solid var(--line);background:var(--card)}
+  h1{font-size:15px;margin:0;font-weight:600;letter-spacing:.5px}
+  .tag{font-size:12px;padding:2px 8px;border-radius:10px;background:#232833;color:var(--dim)}
+  .tag.ok{background:rgba(47,166,106,.15);color:var(--ok)}
+  .tag.bad{background:rgba(217,154,43,.15);color:var(--warn)}
+  main{display:grid;grid-template-columns:1fr 1fr;gap:14px;padding:14px 20px}
+  section{background:var(--card);border:1px solid var(--line);border-radius:10px;
+          overflow:hidden;display:flex;flex-direction:column;height:calc(100vh - 190px)}
+  section h2{font-size:13px;margin:0;padding:10px 14px;border-bottom:1px solid var(--line);
+             color:var(--dim);font-weight:500}
+  .scroll{overflow:auto;flex:1}
+  table{width:100%;border-collapse:collapse}
+  th,td{padding:7px 12px;text-align:left;border-bottom:1px solid #1d222b;font-size:13px}
+  th{position:sticky;top:0;background:#1b1f28;color:var(--dim);font-weight:500;z-index:1}
+  tr:hover td{background:#1b2029}
+  td.num{text-align:right;font-variant-numeric:tabular-nums;color:var(--dim)}
+  td.hit{color:var(--ok);font-weight:600}
+  .on td:first-child{color:var(--ok)}
+  td.appname{font-weight:600;color:#e8edf5}
+  td.pkg{color:var(--dim);font-size:12px;font-family:Consolas,monospace}
+  span.dim{color:var(--dim);font-weight:400}
+  input[type=checkbox]{accent-color:var(--accent);width:14px;height:14px}
+  .bar{display:flex;gap:8px;padding:10px 14px;border-top:1px solid var(--line);flex-wrap:wrap}
+  button{background:#232a36;color:var(--text);border:1px solid var(--line);
+         padding:7px 14px;border-radius:7px;cursor:pointer;font-size:13px}
+  button:hover{border-color:var(--accent);color:#fff}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  button.danger{background:transparent;border-color:#63302f;color:#d97b76}
+  button.danger:hover{background:rgba(217,123,118,.12)}
+  label.chk{display:flex;align-items:center;gap:5px;font-size:13px;
+            color:var(--dim);cursor:pointer;padding:0 6px}
+  label.chk input{accent-color:var(--accent);width:14px;height:14px}
+  #log{height:120px;margin:0 20px 16px;background:#0b0d11;border:1px solid var(--line);
+       border-radius:8px;padding:10px;overflow:auto;font:12px/1.6 Consolas,monospace;
+       color:var(--dim);white-space:pre-wrap}
+  .filter{width:100%;background:#12151b;border:1px solid var(--line);color:var(--text);
+          padding:6px 10px;border-radius:6px;margin:8px 12px;width:calc(100% - 24px)}
+</style></head><body>
+<header>
+  <h1>透明代理控制台</h1>
+  <span class="tag ok">设备: 小米 9 (MI 9)</span>
+  <span class="tag ok">root: 已 root</span>
+  <span class="tag ok">证书: 已挂载</span>
+  <span class="tag ok">reverse: 8080 → 8080</span>
+  <span class="tag ok">localnet: 1</span>
+  <span style="margin-left:auto"></span>
+  <button>刷新</button>
+  <button>获取 Root</button>
+  <button>修复环境</button>
+  <button>挂载证书</button>
+  <button>卸载证书</button>
+</header>
+
+<main>
+  <section>
+    <h2>已安装应用</h2>
+    <input class="filter" placeholder="搜索包名…">
+    <div class="scroll"><table><thead><tr>
+      <th style="width:34px"></th><th style="width:170px">应用名</th><th>包名</th>
+      <th style="width:64px">UID</th><th style="width:86px">状态</th>
+      </tr></thead><tbody>
+      <tr><td><input type="checkbox" checked></td><td class="appname">河北旅游</td><td class="pkg">com.hanweb.android.jszwfw.activity</td><td class="num">10234</td><td>已代理</td></tr>
+      <tr><td><input type="checkbox" checked></td><td class="appname">小翼管家</td><td class="pkg">com.yueme.itv</td><td class="num">10251</td><td>已代理</td></tr>
+      <tr><td><input type="checkbox"></td><td class="appname">微信</td><td class="pkg">com.tencent.mm</td><td class="num">10103</td><td></td></tr>
+      <tr><td><input type="checkbox"></td><td class="appname">支付宝</td><td class="pkg">com.eg.android.AlipayGphone</td><td class="num">10128</td><td></td></tr>
+      <tr><td><input type="checkbox"></td><td class="appname">淘宝</td><td class="pkg">com.taobao.taobao</td><td class="num">10146</td><td></td></tr>
+      <tr><td><input type="checkbox"></td><td class="appname">抖音</td><td class="pkg">com.ss.android.ugc.aweme</td><td class="num">10172</td><td></td></tr>
+      <tr><td><input type="checkbox"></td><td class="appname">高德地图</td><td class="pkg">com.autonavi.minimap</td><td class="num">10189</td><td></td></tr>
+      <tr><td><input type="checkbox"></td><td class="appname">京东</td><td class="pkg">com.jingdong.app.mall</td><td class="num">10203</td><td></td></tr>
+      <tr><td><input type="checkbox"></td><td class="appname">美团</td><td class="pkg">com.sankuai.meituan</td><td class="num">10218</td><td></td></tr>
+      <tr><td><input type="checkbox"></td><td class="appname">滴滴出行</td><td class="pkg">com.sdu.didi.psnger</td><td class="num">10226</td><td></td></tr>
+      <tr><td><input type="checkbox"></td><td class="appname">网易云音乐</td><td class="pkg">com.netease.cloudmusic</td><td class="num">10241</td><td></td></tr>
+      <tr><td><input type="checkbox"></td><td class="appname">哔哩哔哩</td><td class="pkg">tv.danmaku.bili</td><td class="num">10258</td><td></td></tr>
+    </tbody></table></div>
+    <div class="bar">
+      <button class="primary">加入代理</button>
+      <button>移出代理</button>
+      <label class="chk"><input type="checkbox"> 全端口</label>
+      <button>全选</button>
+      <button>全不选</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>当前转发规则（包数 = 真实命中）</h2>
+    <div class="scroll"><table><thead><tr>
+      <th>应用</th><th>包名</th><th style="width:52px">协议</th>
+      <th style="width:52px">端口</th>
+      <th style="text-align:right;width:64px">包数</th>
+      <th style="text-align:right;width:80px">字节</th>
+      </tr></thead><tbody>
+      <tr class="on"><td class="appname">河北旅游</td><td class="pkg">com.hanweb.android.jszwfw</td><td>tcp</td><td class="num">443</td><td class="num hit">1246</td><td class="num">2.1 MB</td></tr>
+      <tr class="on"><td class="appname">河北旅游</td><td class="pkg">com.hanweb.android.jszwfw</td><td>tcp</td><td class="num">80</td><td class="num hit">87</td><td class="num">128 KB</td></tr>
+      <tr class="on"><td class="appname">小翼管家</td><td class="pkg">com.yueme.itv</td><td>tcp</td><td class="num">443</td><td class="num hit">3104</td><td class="num">8.7 MB</td></tr>
+      <tr class="on"><td class="appname">小翼管家</td><td class="pkg">com.yueme.itv</td><td>tcp</td><td class="num">8080</td><td class="num hit">52</td><td class="num">64 KB</td></tr>
+      <tr class="on"><td class="appname">小翼管家</td><td class="pkg">com.yueme.itv</td><td>udp</td><td class="num">443</td><td class="num hit">18</td><td class="num">12 KB</td></tr>
+    </tbody></table></div>
+    <div class="bar">
+      <button class="danger">清理全部代理</button>
+    </div>
+  </section>
+</main>
+<div id="log">[i] 设备已连接：MI 9 (Android 11)
+[i] root 状态：已 root (su + resetprop)
+[i] 证书：/data/adb/cacerts 已挂载到 /system/etc/security/cacerts（138 → 140）
+[i] adb reverse tcp:8080 tcp:8080 已建立
+[+] 加入代理：com.yueme.itv (uid 10251)，规则 80/443/8080
+[+] 加入代理：com.hanweb.android.jszwfw.activity (uid 10234)，规则 80/443/8080
+[i] 命中计数刷新：1246 / 3104 包，流量正常进入 Burp</div>
+</body></html>
