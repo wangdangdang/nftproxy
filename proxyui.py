@@ -251,10 +251,8 @@ class ProxyUI:
                 uid = core.get_uid(pkg)
                 if uid is None:
                     continue
-                for dport in core.TCP_PORTS:
+                for dport in list(core.TCP_PORTS) + [None]:
                     core.del_one(uid, "tcp", dport)
-                for dport in core.UDP_PORTS:
-                    core.del_one(uid, "udp", dport)
                 done += 1
             return done
 

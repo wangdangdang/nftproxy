@@ -42,7 +42,7 @@ python proxyctl.py clear
 ## proxyweb.py 界面
 
 - 左栏列出手机上的第三方 App，显示**中文应用名 + 包名**，支持搜索
-- 勾选后点「加入代理」，自动查 uid、加 80/443/8080 三条规则
+- 勾选后点「加入代理」，自动查 uid、加 80 / 443 两条规则
 - 右栏是当前规则，**包数列是 iptables 真实命中数**，能确认流量有没有进来
 - 「清理全部代理」带二次确认，一键恢复直连
 
@@ -67,11 +67,8 @@ aapt 自动从 `Android/Sdk/build-tools/` 挑最高版本，也可用环境变�
 | 命令 | 作用 |
 |---|---|
 | `list` | 查看当前规则、reverse、route_localnet、命中计数 |
-| `add <包名>` | 加入代理，默认只转 80 / 443 / 8080 |
-| `add <包名> --all` | **该 App 所有 TCP 端口都转**（排除回环） |
-| `add <包名> --ports 80,8443,9000` | 自定义端口列表 |
-| `add <包名> --udp` | 同时转 UDP 443，逼 QUIC 回退 TCP |
-| `del <包名>` | 撤掉（指定端口和全端口两种形式一起清） |
+| `add <包名>` | 加入代理，转 80 / 443 |
+| `del <包名>` | 撤掉 |
 | `clear` | 清空所有转发规则 |
 | `fix` | 修复 adb reverse / route_localnet |
 | `root` | 获取 root（adb root / su + resetprop），`--check` 只看状态 |
@@ -96,21 +93,17 @@ python proxyctl.py cert auto     # 开机自动挂，reboot 后就不用管了
 
 ### 端口范围
 
-默认只挡 80/443/8080，是因为这三个覆盖了绝大多数明文和 TLS 流量。但有些 App 会走非标准端口（8443、9000、私有协议端口），这时候用 `--all`：
-
-```bash
-python proxyctl.py add com.xxx --all
-```
-
-生成的规则长这样：
+只处理 **80** 和 **443**。这两个覆盖了绝大多数明文和 TLS 流量，规则也最不容易误伤：
 
 ```
--p tcp -m owner --uid-owner <uid> ! -d 127.0.0.0/8 -j REDIRECT --to-ports 8080
+-p tcp -m owner --uid-owner <uid> -m tcp --dport 443 -j REDIRECT --to-ports 8080
 ```
 
-比默认规则少了 `--dport`，多了 `! -d 127.0.0.0/8`——排除回环，否则 App 连自己进程里的本地服务也会被劫持进去。
+不放全端口是有意为之：Burp 只能解析 HTTP/HTTPS，把私有 TCP 协议的连接也塞进 8080，
+Burp 认不出来就会把连接搞死，App 表现为「网络异常」。只盯 80/443，抓不到的东西不乱动，
+App 的稳定性优先。
 
-> 注意：**Burp 只能解析 HTTP/HTTPS**。全端口转发之后，走私有 TCP 协议的连接也会被塞进 8080，Burp 认不出来就可能把连接搞死，App 表现为「网络异常」。这种情况要么用 `--ports` 精确指定，要么在 Burp 里看是否存在可以透传的选项。
+> App 走了非标准端口（8443、9000 之类）时，这些流量不会被劫持 —— 这是当前版本的已知限制。
 
 ## 提权方式
 
@@ -159,7 +152,12 @@ iptables -t nat -A OUTPUT -p tcp -m owner --uid-owner <uid> \
 App 还没发起新连接。`force-stop` 后重启 App 试试；已建立的旧连接不会被重定向。
 
 **部分请求抓不到**
-多半走了 QUIC（UDP 443）。`add <包名> --udp` 加上 UDP 转发，QUIC 握手失败后 App 会回退 TCP。
+
+两个常见原因：
+
+1. 走了 **QUIC**（UDP 443）。当前版本只转 TCP，QUIC 不会进 Burp。可以在 Burp 里关掉
+   HTTP/2 或者让 App 侧的 QUIC 失败后回落 —— 但这属于 App 行为，不一定可控。
+2. 走了**非标准端口**（8443、9000 之类）。当前版本只处理 80 / 443。
 
 **端口 8899 被占**
 脚本会自动往后找 8900/8901。注意别同时开多个实例，容易查到旧进程的数据。

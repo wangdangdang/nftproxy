@@ -208,7 +208,7 @@ def get_state():
             "root": mode or "", "cert": cert_on}
 
 
-def do_add(pkgs, all_ports=False):
+def do_add(pkgs):
     with LOCK:
         core.ensure_localnet()
         core.ensure_reverse()
@@ -217,11 +217,10 @@ def do_add(pkgs, all_ports=False):
             uid = core.get_uid(pkg)
             if uid is None:
                 continue
-            targets = [None] if all_ports else list(core.TCP_PORTS)
-            for dport in targets:
+            for dport in core.TCP_PORTS:
                 core.add_one(uid, "tcp", dport)
             n += 1
-    return {"ok": True, "count": n, "all": all_ports}
+    return {"ok": True, "count": n}
 
 
 def do_del(pkgs):
@@ -231,10 +230,9 @@ def do_del(pkgs):
             uid = core.get_uid(pkg)
             if uid is None:
                 continue
-            for dport in core.TCP_PORTS:
+            # 顺带清一遍全端口形式，免得早期版本留下的宽规则还在
+            for dport in list(core.TCP_PORTS) + [None]:
                 core.del_one(uid, "tcp", dport)
-            for dport in core.UDP_PORTS:
-                core.del_one(uid, "udp", dport)
             n += 1
     return {"ok": True, "count": n}
 
@@ -316,7 +314,7 @@ class Handler(BaseHTTPRequestHandler):
 
         pkgs = data.get("pkgs") or []
         if self.path == "/api/add":
-            self._send(json.dumps(do_add(pkgs, bool(data.get("all")))))
+            self._send(json.dumps(do_add(pkgs)))
         elif self.path == "/api/del":
             self._send(json.dumps(do_del(pkgs)))
         elif self.path == "/api/clear":
@@ -411,9 +409,7 @@ HTML = """<!DOCTYPE html>
     <div class="bar">
       <button class="primary" onclick="act('/api/add')">加入代理</button>
       <button onclick="act('/api/del')">移出代理</button>
-      <label class="chk" title="该 App 所有 TCP 端口都转发，不只是 80/443/8080">
-        <input type="checkbox" id="allp"> 全端口
-      </label>
+      <span class="chk" style="cursor:default">转发端口 80 / 443</span>
       <button onclick="toggleAll(true)">全选</button>
       <button onclick="toggleAll(false)">全不选</button>
     </div>
@@ -576,10 +572,8 @@ async function act(url){
   const pkgs = selected();
   if (!pkgs.length){ log("[!] 先勾选要操作的 App"); return; }
   const isAdd = url.includes('add');
-  const all = isAdd && document.getElementById('allp').checked;
-  log("[*] " + (isAdd ? "加入代理" : "移出代理") + (all ? "（全端口）" : "") +
-      ": " + pkgs.join(", "));
-  const res = await post(url, {pkgs: pkgs, all: all});
+  log("[*] " + (isAdd ? "加入代理" : "移出代理") + ": " + pkgs.join(", "));
+  const res = await post(url, {pkgs: pkgs});
   log("[+] 完成，处理 " + (res.count || 0) + " 个");
   await load();
 }

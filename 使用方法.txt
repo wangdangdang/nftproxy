@@ -2,7 +2,7 @@ APP抓包前提：证书已经安装、手机已经root、电脑连接手机
 打开burp（勾选透明代理options>>edit>>request handling>>勾选Support invisible proxying），工具默认转发到8080端口
 使用方法：
 python proxyweb.py  工具打开本地8899端口
-勾选要抓包的App，选择全端口（不选择全端口只抓80、443、8080），点击加入代理。
+勾选要抓包的App，点击加入代理（只转发 80 和 443 端口）。
 
 打开APP即可。
 ──────────────────────────

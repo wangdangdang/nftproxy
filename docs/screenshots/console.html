@@ -87,7 +87,7 @@
     <div class="bar">
       <button class="primary">加入代理</button>
       <button>移出代理</button>
-      <label class="chk"><input type="checkbox"> 全端口</label>
+      <span class="chk" style="cursor:default">转发端口 80 / 443</span>
       <button>全选</button>
       <button>全不选</button>
     </div>
@@ -104,8 +104,6 @@
       <tr class="on"><td class="appname">河北旅游</td><td class="pkg">com.hanweb.android.jszwfw</td><td>tcp</td><td class="num">443</td><td class="num hit">1246</td><td class="num">2.1 MB</td></tr>
       <tr class="on"><td class="appname">河北旅游</td><td class="pkg">com.hanweb.android.jszwfw</td><td>tcp</td><td class="num">80</td><td class="num hit">87</td><td class="num">128 KB</td></tr>
       <tr class="on"><td class="appname">小翼管家</td><td class="pkg">com.yueme.itv</td><td>tcp</td><td class="num">443</td><td class="num hit">3104</td><td class="num">8.7 MB</td></tr>
-      <tr class="on"><td class="appname">小翼管家</td><td class="pkg">com.yueme.itv</td><td>tcp</td><td class="num">8080</td><td class="num hit">52</td><td class="num">64 KB</td></tr>
-      <tr class="on"><td class="appname">小翼管家</td><td class="pkg">com.yueme.itv</td><td>udp</td><td class="num">443</td><td class="num hit">18</td><td class="num">12 KB</td></tr>
     </tbody></table></div>
     <div class="bar">
       <button class="danger">清理全部代理</button>
@@ -116,7 +114,7 @@
 [i] root 状态：已 root (su + resetprop)
 [i] 证书：/data/adb/cacerts 已挂载到 /system/etc/security/cacerts（138 → 140）
 [i] adb reverse tcp:8080 tcp:8080 已建立
-[+] 加入代理：com.yueme.itv (uid 10251)，规则 80/443/8080
-[+] 加入代理：com.hanweb.android.jszwfw.activity (uid 10234)，规则 80/443/8080
+[+] 加入代理：com.yueme.itv (uid 10251)，规则 80/443
+[+] 加入代理：com.hanweb.android.jszwfw.activity (uid 10234)，规则 80/443
 [i] 命中计数刷新：1246 / 3104 包，流量正常进入 Burp</div>
 </body></html>

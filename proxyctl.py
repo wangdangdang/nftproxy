@@ -5,7 +5,6 @@ proxyctl.py —— 按「包名」管理透明代理，不用再手写 uid 和 i
 
     python proxyctl.py list                     # 看当前谁在走代理
     python proxyctl.py add com.yueme.itv        # 让小翼管家走 Burp
-    python proxyctl.py add com.xxx --udp        # 顺带把 UDP 443 也转了（逼 QUIC 回退 TCP）
     python proxyctl.py del com.yueme.itv        # 撤掉
     python proxyctl.py clear                    # 清空所有转发规则
     python proxyctl.py fix                      # 修复 adb reverse / route_localnet
@@ -41,8 +40,9 @@ ADB_ROOT_CMDS = (
     "kill -9 $(pidof adbd)"
 )
 
-TCP_PORTS = (80, 443, 8080)
-UDP_PORTS = (443,)
+# 只处理 80 / 443 —— 这两个覆盖了绝大多数的明文和 TLS 流量。
+# 8080 不放在默认列表里：那是本机 Burp 的端口，转发它只会让流量绕一圈。
+TCP_PORTS = (80, 443)
 
 # 系统证书目录：把带 Burp CA 的副本 bind mount 进去，App 才认
 CACERT_SRC = "/data/adb/cacerts"
@@ -168,8 +168,7 @@ def uid_map():
 
 # ---------------- 规则 ----------------
 def rule_spec(uid, proto, dport=None):
-    """dport=None 表示该 App 的所有端口。
-    全端口时排除回环，否则 App 连自己进程/本地服务也会被劫持。"""
+    """dport=None 表示该 App 的所有端口（只用于清理早期版本留下的宽规则）。"""
     base = "-p %s -m owner --uid-owner %d" % (proto, uid)
     if dport:
         base += " -m %s --dport %d" % (proto, dport)
@@ -228,16 +227,6 @@ def ensure_localnet():
 
 
 # ---------------- 子命令 ----------------
-def _tcp_targets(args):
-    """全端口 / 指定端口 / 默认三个端口"""
-    if getattr(args, "all_ports", False):
-        return [None]
-    ports = getattr(args, "ports", None)
-    if ports:
-        return [int(p) for p in str(ports).split(",") if p.strip()]
-    return list(TCP_PORTS)
-
-
 def cmd_add(args):
     uid = get_uid(args.pkg)
     if uid is None:
@@ -248,19 +237,13 @@ def cmd_add(args):
     ok_rev = ensure_reverse()
 
     cnt = 0
-    for dport in _tcp_targets(args):
+    for dport in TCP_PORTS:
         if add_one(uid, "tcp", dport):
             cnt += 1
-    if args.udp:
-        for dport in UDP_PORTS:
-            if add_one(uid, "udp", dport):
-                cnt += 1
 
-    scope = "全部 TCP 端口（除回环）" if getattr(args, "all_ports", False) \
-        else "端口 " + ",".join(str(d) for d in _tcp_targets(args))
     print("[+] %s  uid=%d  已加 %d 条转发规则 -> 127.0.0.1:%d"
           % (args.pkg, uid, cnt, PORT))
-    print("[i] 覆盖范围: %s" % scope)
+    print("[i] 覆盖范围: 端口 %s" % ",".join(str(d) for d in TCP_PORTS))
     if not ok_rev:
         print("[!] adb reverse 没建起来，试 python proxyctl.py fix")
     print("[i] 证书假定已就绪；没装过的话跑一次 fix 或 cert on")
@@ -273,11 +256,9 @@ def cmd_del(args):
     if uid is None:
         print("[!] 没查到 %s 的 uid" % args.pkg)
         return 1
-    # 指定端口和全端口两种形式都清一遍，避免残留
+    # 额外清一遍全端口形式，避免早期版本留下的宽规则残留在手机里
     for dport in list(TCP_PORTS) + [None]:
         del_one(uid, "tcp", dport)
-    for dport in list(UDP_PORTS) + [None]:
-        del_one(uid, "udp", dport)
     print("[-] %s (uid=%d) 的转发规则已清除" % (args.pkg, uid))
     return 0
 
@@ -643,10 +624,6 @@ def main():
 
     p_add = sub.add_parser("add", help="让指定 App 走 Burp")
     p_add.add_argument("pkg")
-    p_add.add_argument("--all", dest="all_ports", action="store_true",
-                       help="该 App 的所有 TCP 端口都转发（排除回环）")
-    p_add.add_argument("--ports", help="自定义端口，逗号分隔，如 80,8443,9000")
-    p_add.add_argument("--udp", action="store_true", help="同时转发 UDP 443（逼 QUIC 回退 TCP）")
     p_add.set_defaults(func=cmd_add)
 
     p_del = sub.add_parser("del", help="撤掉指定 App 的转发")
