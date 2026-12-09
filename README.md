@@ -1,5 +1,11 @@
 # proxy-console —— APP抓包工具
 
+！！！！！最新版请关注公众号"Wangdang"，发送“小程序调试”获取！
+
+1、最新版支持自动安装证书
+2、最新版支持指定APP抓包
+3、一键启动！！
+
 配合 Burp 的 invisible proxying，按**包名**把指定 App 的流量劫持到本机 8080。
 不用再手写 uid、不用记 iptables 语法。
 
