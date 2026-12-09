@@ -48,9 +48,10 @@ ADB_ROOT_CMDS = (
     "kill -9 $(pidof adbd)"
 )
 
-# 只处理 80 / 443 —— 这两个覆盖了绝大多数的明文和 TLS 流量。
-# 8080 不放在默认列表里：那是本机 Burp 的端口，转发它只会让流量绕一圈。
+# 默认转发该 App 的**所有 TCP 端口**（排除回环），这样走非标准端口的 App 也能抓到。
+# 需要只盯 80/443 的话，网页上勾掉「全端口」即可，对应命令行 --only-web。
 TCP_PORTS = (80, 443)
+ALL_PORTS = True
 
 # 系统证书目录：把带 Burp CA 的副本 bind mount 进去，App 才认
 CACERT_SRC = "/data/adb/cacerts"
@@ -388,6 +389,17 @@ def ensure_localnet():
 
 
 # ---------------- 子命令 ----------------
+def _tcp_targets(args):
+    """决定要转哪些端口。默认全端口；--only-web / --ports 可收窄。"""
+    if getattr(args, "ports", None):
+        return [int(p) for p in str(args.ports).split(",") if p.strip()]
+    if getattr(args, "only_web", False):
+        return list(TCP_PORTS)
+    if getattr(args, "all_ports", False):
+        return [None]
+    return [None] if ALL_PORTS else list(TCP_PORTS)
+
+
 def cmd_add(args):
     uid = get_uid(args.pkg)
     if uid is None:
@@ -397,14 +409,17 @@ def cmd_add(args):
     ensure_localnet()
     ok_rev = ensure_reverse()
 
+    targets = _tcp_targets(args)
     cnt = 0
-    for dport in TCP_PORTS:
+    for dport in targets:
         if add_one(uid, "tcp", dport):
             cnt += 1
 
+    scope = ("全部 TCP 端口（除回环）" if targets == [None]
+             else "端口 " + ",".join(str(d) for d in targets))
     print("[+] %s  uid=%d  已加 %d 条转发规则 -> 127.0.0.1:%d"
           % (args.pkg, uid, cnt, PORT))
-    print("[i] 覆盖范围: 端口 %s" % ",".join(str(d) for d in TCP_PORTS))
+    print("[i] 覆盖范围: %s" % scope)
     if not ok_rev:
         print("[!] adb reverse 没建起来，试 python proxyctl.py fix")
     print("[i] 证书假定已就绪；没装过的话跑一次 fix 或 cert on")
@@ -1045,6 +1060,11 @@ def main():
 
     p_add = sub.add_parser("add", help="让指定 App 走 Burp")
     p_add.add_argument("pkg")
+    p_add.add_argument("--all", dest="all_ports", action="store_true",
+                       help="（默认就是）该 App 所有 TCP 端口都转发，排除回环")
+    p_add.add_argument("--only-web", dest="only_web", action="store_true",
+                       help="只转 80 / 443，不管其他端口")
+    p_add.add_argument("--ports", help="只转指定端口，逗号分隔，如 80,8443,9000")
     p_add.set_defaults(func=cmd_add)
 
     p_del = sub.add_parser("del", help="撤掉指定 App 的转发")

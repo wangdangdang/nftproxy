@@ -39,8 +39,8 @@ python proxyctl.py clear
 2. 手机 USB 连接、adb 已授权、有 root（脚本用 `/data/local/tmp/.cch` 提权）
 3. Burp 的 Proxy Listener 勾上 **Support invisible proxying**
 4. 手机**系统代理保持关闭**——否则请求走两条路
-5. 想看中文应用名的话，装个 **aapt**（Android SDK build-tools 里），
-   或用环境变量 `AAPT` 指过去；没有就只显示包名，不影响抓包
+
+中文应用名由内置的纯 Python 解析器处理，**不需要装 aapt**。
 
 ### 多台设备怎么选
 
@@ -71,24 +71,29 @@ python proxyctl.py dev use <序列号>       # 指定操作哪一台
 
 ## 应用名是怎么来的
 
-不能直接拉 APK（小翼管家一个就 268MB）。改成只抠两个小文件：
+**不需要 aapt**。`apkname.py` 里是纯 Python 的二进制解析器，直接读 APK 里的两个文件：
 
 ```bash
-adb exec-out unzip -p <base.apk> AndroidManifest.xml   # ~190KB
-adb exec-out unzip -p <base.apk> resources.arsc        # 1-10MB
+adb exec-out unzip -p <base.apk> AndroidManifest.xml   # 二进制 AXML
+adb exec-out unzip -p <base.apk> resources.arsc        # 资源表
 ```
 
-本地拼成只含这两个文件的最小 APK，交给 aapt 读 `application-label`。
-aapt 自动从 `Android/Sdk/build-tools/` 挑最高版本，也可用环境变量 `AAPT` 指定。
+- `AndroidManifest.xml` 是二进制 XML，`application android:label` 的值通常是资源 ID 引用
+- `resources.arsc` 按 `package -> type -> entry` 组织，用那个 ID 查出真正的字符串
 
-结果缓存在 `tmp/applabels.json`，首次约 2 分钟跑完 57 个，之后秒开。
+所以中文名能原样显示（苏服办、中国工商银行、货拉拉司机版…），也不用为了一个名字去拉 268MB 的整包。
+结果缓存在 `tmp/applabels.json`，首次约 20 秒跑完 50 多个应用，之后秒开。
+
+> 机器上恰好有 aapt 的话会作为兜底再用一次，但没有也能正常工作。
 
 ## proxyctl.py 命令
 
 | 命令 | 作用 |
 |---|---|
 | `list` | 查看当前规则、reverse、route_localnet、命中计数 |
-| `add <包名>` | 加入代理，转 80 / 443 |
+| `add <包名>` | 加入代理，**默认转该 App 所有 TCP 端口** |
+| `add <包名> --only-web` | 只转 80 / 443 |
+| `add <包名> --ports 80,8443` | 只转指定端口 |
 | `del <包名>` | 撤掉 |
 | `clear` | 清空所有转发规则 |
 | `fix` | 修复 adb reverse / route_localnet |
@@ -139,17 +144,26 @@ python proxyctl.py cert auto     # 开机自动挂，reboot 后就不用管了
 
 ### 端口范围
 
-只处理 **80** 和 **443**。这两个覆盖了绝大多数明文和 TLS 流量，规则也最不容易误伤：
+**默认转发该 App 的所有 TCP 端口**（排除回环），这样走非标准端口的 App 也能抓到：
 
 ```
--p tcp -m owner --uid-owner <uid> -m tcp --dport 443 -j REDIRECT --to-ports 8080
+-p tcp -m owner --uid-owner <uid> ! -d 127.0.0.0/8 -j REDIRECT --to-ports 8080
 ```
 
-不放全端口是有意为之：Burp 只能解析 HTTP/HTTPS，把私有 TCP 协议的连接也塞进 8080，
-Burp 认不出来就会把连接搞死，App 表现为「网络异常」。只盯 80/443，抓不到的东西不乱动，
-App 的稳定性优先。
+`! -d 127.0.0.0/8` 是排除回环，否则 App 连自己进程里的本地服务也会被劫持进去。
 
-> App 走了非标准端口（8443、9000 之类）时，这些流量不会被劫持 —— 这是当前版本的已知限制。
+想收窄范围的话：
+
+```bash
+python proxyctl.py add com.xxx --only-web        # 只转 80 / 443
+python proxyctl.py add com.xxx --ports 80,8443   # 只转指定端口
+```
+
+网页上取消勾选「全端口」等价于 `--only-web`。
+
+> 注意：**Burp 只能解析 HTTP/HTTPS**。走私有 TCP 协议的连接也会被塞进 8080，
+> Burp 认不出来就可能把连接搞死，App 表现为「网络异常」。遇到这种情况用
+> `--ports` 精确指定，或者只转 80/443。
 
 ## 提权方式
 

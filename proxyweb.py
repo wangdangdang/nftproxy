@@ -25,6 +25,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import proxyctl as core
+import apkname
 
 PORT_WEB = 8899
 LOCK = threading.Lock()
@@ -92,9 +93,10 @@ def _exec_out(cmd, timeout=90):
 
 
 def resolve_label(pkg):
-    """返回中文应用名，失败返回 None"""
-    if not AAPT:
-        return None
+    """返回中文应用名，失败返回 None。
+
+    默认走 apkname.py 的纯 Python 解析（不需要 aapt）；万一解析失败、
+    机器上又恰好有 aapt，再拿它兜一次底。"""
     try:
         out = core.adb_shell("pm path %s" % pkg)
         paths = [l.split(":", 1)[1].strip()
@@ -108,6 +110,14 @@ def resolve_label(pkg):
             return None
         arsc = _exec_out("unzip -p '%s' resources.arsc" % apk)
 
+        # 1) 纯 Python 解析
+        name = apkname.label_from_apk_parts(mani, arsc)
+        if name:
+            return name
+
+        # 2) 有 aapt 的话再试一次
+        if not AAPT:
+            return None
         tmp = os.path.join(BASE, "tmp", "_lbl_%s.apk" % abs(hash(pkg)))
         os.makedirs(os.path.dirname(tmp), exist_ok=True)
         with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
@@ -144,9 +154,9 @@ def _label_worker():
 
 
 def queue_labels(apps):
-    """把还没解析过的包丢进后台队列，不阻塞请求"""
-    if not AAPT:
-        return
+    """把还没解析过的包丢进后台队列，不阻塞请求。
+
+    不再依赖 aapt —— 纯 Python 解析器任何时候都能跑。"""
     for a in apps:
         pkg = a["pkg"]
         with LABEL_LOCK:
@@ -247,7 +257,7 @@ def do_device(serial):
     return {"ok": True, "target": core.TARGET_SERIAL or ""}
 
 
-def do_add(pkgs):
+def do_add(pkgs, all_ports=True):
     with LOCK:
         core.ensure_localnet()
         core.ensure_reverse()
@@ -256,10 +266,11 @@ def do_add(pkgs):
             uid = core.get_uid(pkg)
             if uid is None:
                 continue
-            for dport in core.TCP_PORTS:
+            targets = [None] if all_ports else list(core.TCP_PORTS)
+            for dport in targets:
                 core.add_one(uid, "tcp", dport)
             n += 1
-    return {"ok": True, "count": n}
+    return {"ok": True, "count": n, "all": all_ports}
 
 
 def do_del(pkgs):
@@ -269,7 +280,7 @@ def do_del(pkgs):
             uid = core.get_uid(pkg)
             if uid is None:
                 continue
-            # 顺带清一遍全端口形式，免得早期版本留下的宽规则还在
+            # 指定端口和全端口两种形式都清一遍，避免残留
             for dport in list(core.TCP_PORTS) + [None]:
                 core.del_one(uid, "tcp", dport)
             n += 1
@@ -378,7 +389,7 @@ class Handler(BaseHTTPRequestHandler):
 
         pkgs = data.get("pkgs") or []
         if self.path == "/api/add":
-            self._send(json.dumps(do_add(pkgs)))
+            self._send(json.dumps(do_add(pkgs, bool(data.get("all", True)))))
         elif self.path == "/api/del":
             self._send(json.dumps(do_del(pkgs)))
         elif self.path == "/api/clear":
@@ -485,7 +496,9 @@ HTML = """<!DOCTYPE html>
     <div class="bar">
       <button class="primary" onclick="act('/api/add')">加入代理</button>
       <button onclick="act('/api/del')">移出代理</button>
-      <span class="chk" style="cursor:default">转发端口 80 / 443</span>
+      <label class="chk" title="默认转发该 App 的所有 TCP 端口（排除回环）；取消勾选则只转 80/443">
+        <input type="checkbox" id="allp" checked> 全端口
+      </label>
       <button onclick="toggleAll(true)">全选</button>
       <button onclick="toggleAll(false)">全不选</button>
     </div>
@@ -716,8 +729,10 @@ async function act(url){
   const pkgs = selected();
   if (!pkgs.length){ log("[!] 先勾选要操作的 App"); return; }
   const isAdd = url.includes('add');
-  log("[*] " + (isAdd ? "加入代理" : "移出代理") + ": " + pkgs.join(", "));
-  const res = await post(url, {pkgs: pkgs});
+  const all = isAdd && document.getElementById('allp').checked;
+  log("[*] " + (isAdd ? "加入代理" : "移出代理") + (all ? "（全端口）" : "（仅 80/443）") +
+      ": " + pkgs.join(", "));
+  const res = await post(url, {pkgs: pkgs, all: all});
   log("[+] 完成，处理 " + (res.count || 0) + " 个");
   await load();
 }
@@ -738,13 +753,13 @@ setInterval(() => { if (!document.hidden) load(); }, 5000);
 
 def main():
     _load_labels()
+    t = threading.Thread(target=_label_worker)
+    t.daemon = True
+    t.start()
     if AAPT:
-        t = threading.Thread(target=_label_worker)
-        t.daemon = True
-        t.start()
-        print("[+] aapt: %s" % AAPT)
+        print("[+] 应用名解析：内置解析器（另检测到 aapt: %s）" % AAPT)
     else:
-        print("[!] 没找到 aapt，应用名会显示包名（可设环境变量 AAPT）")
+        print("[+] 应用名解析：内置解析器（纯 Python，不需要 aapt）")
 
     port = PORT_WEB
     for _ in range(10):
