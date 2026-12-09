@@ -266,6 +266,7 @@ def do_cert(action):
     a = _Args()
     a.action = action
     a.off = False
+    a.force = False
 
     buf = io.StringIO()
     try:
@@ -327,6 +328,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(json.dumps(do_cert("on")))
         elif self.path == "/api/cert_off":
             self._send(json.dumps(do_cert("off")))
+        elif self.path == "/api/cert_install":
+            self._send(json.dumps(do_cert("install")))
         elif self.path == "/api/cert_status":
             self._send(json.dumps(do_cert("status")))
         else:
@@ -394,7 +397,7 @@ HTML = """<!DOCTYPE html>
   <button onclick="load()">刷新</button>
   <button onclick="getRoot()">获取 Root</button>
   <button onclick="fixEnv()">修复环境</button>
-  <button onclick="certOn()">挂载证书</button>
+  <button class="primary" onclick="certInstall()" title="检测不到证书时自动从 Burp 下载，转成 Android 需要的格式并挂载">一键安装证书</button>
   <button onclick="certOff()">卸载证书</button>
 </header>
 
@@ -485,13 +488,14 @@ function certLog(r){
   if (r.msg) r.msg.split("\\n").forEach(l => log("    " + l));
 }
 
-async function certOn(){
-  log("[*] 挂载系统证书：项目 certs/ → 手机 → bind mount 进 /system/etc/security/cacerts");
-  const r = await post('/api/cert_on');
+async function certInstall(){
+  log("[*] 一键安装证书：检测 → 需要时从 Burp 下载 → 转格式 → 挂载");
+  log("    （原有的系统证书会整体保留，不会被覆盖）");
+  const r = await post('/api/cert_install');
   certLog(r);
   log(r.ok && r.cert
-      ? "[+] 证书已挂载（系统目录现在 " + r.dst + " 个）"
-      : "[!] 证书挂载失败，看看上面哪一步报错");
+      ? "[+] 证书就绪（系统目录现在 " + r.dst + " 个，含原有证书）"
+      : "[!] 安装没完成，看上面的提示；常见原因是 Burp 没开或没开 Proxy 监听");
   await load();
 }
 

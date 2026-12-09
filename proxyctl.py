@@ -17,11 +17,15 @@ proxyctl.py —— 按「包名」管理透明代理，不用再手写 uid 和 i
 """
 import argparse
 import base64
+import hashlib
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 
 ADB = os.environ.get("ADB", "adb")
 CCH = "/data/local/tmp/.cch"
@@ -313,6 +317,193 @@ def cert_files_local():
     return out
 
 
+# ---------------- 从 Burp 自动取证书 ----------------
+def port_alive(host="127.0.0.1", port=PORT, timeout=1.5):
+    s = socket.socket()
+    s.settimeout(timeout)
+    try:
+        s.connect((host, port))
+        return True
+    except Exception:
+        return False
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+
+
+def fetch_burp_cert(host="127.0.0.1", port=PORT, dst_dir=None):
+    """
+    从 Burp 的 Proxy Listener 拉 CA 证书。
+
+    两个来源都试：
+      1) http://host:port/cert   —— Burp 内置的证书下载端点，返回 DER
+      2) 直接对 host:port 发一个 TLS 握手，抓它的自签证书 ——
+         监听器没开「cert 端点」时走这条，只要 CA 已经从 Burp 导出过就能拿到
+
+    返回保存下来的文件路径，失败抛异常。
+    """
+    dst_dir = dst_dir or CERT_DIR
+    os.makedirs(dst_dir, exist_ok=True)
+    raw = None
+
+    # 1) /cert 端点
+    try:
+        url = "http://%s:%d/cert" % (host, port)
+        with urllib.request.urlopen(url, timeout=6) as r:
+            data = r.read()
+        if data and len(data) > 100:
+            raw = data
+    except Exception:
+        raw = None
+
+    # 2) 握手取证书
+    if raw is None:
+        try:
+            import ssl
+            ctx = ssl._create_unverified_context()
+            with socket.create_connection((host, port), timeout=6) as sock:
+                with ctx.wrap_socket(sock, server_hostname=host) as ssock:
+                    der = ssock.getpeercert(binary_form=True)
+            if der:
+                raw = der
+        except Exception as e:
+            raise RuntimeError(
+                "连不上 Burp 的 %s:%d —— 先确认 Burp 正在运行、"
+                "Proxy Listener 已开启（%s）" % (host, port, e))
+
+    if not raw:
+        raise RuntimeError("没有取到证书内容")
+
+    # 统一转成 PEM 落盘，方便 openssl 处理
+    path = os.path.join(dst_dir, "_burp_download.der")
+    with open(path, "wb") as f:
+        f.write(raw)
+
+    pem = os.path.join(dst_dir, "_burp_download.pem")
+    if _der_to_pem(path, pem):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        return pem
+    return path
+
+
+def _der_to_pem(src, dst):
+    """openssl 把 DER 转 PEM；失败返回 False"""
+    for inform in ("DER", "PEM"):
+        try:
+            r = subprocess.run(
+                ["openssl", "x509", "-inform", inform, "-in", src,
+                 "-out", dst, "-outform", "PEM"],
+                capture_output=True, timeout=20)
+            if r.returncode == 0 and os.path.exists(dst) and os.path.getsize(dst) > 100:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def cert_fingerprint(path):
+    """算证书指纹，用于判断「手机上已经装的是不是同一张」"""
+    for inform in ("PEM", "DER"):
+        try:
+            r = subprocess.run(
+                ["openssl", "x509", "-inform", inform, "-in", path,
+                 "-noout", "-fingerprint", "-sha256"],
+                capture_output=True, timeout=20)
+            out = r.stdout.decode("utf-8", "replace").strip()
+            m = re.search(r"=([0-9A-F:]{20,})", out)
+            if m:
+                return m.group(1).replace(":", "").lower()
+        except Exception:
+            continue
+    # 没有 openssl 时退化成整文件摘要（只对同一编码格式有效）
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except Exception:
+        return None
+
+
+def _cert_installed(uid_name):
+    """手机上自定义证书目录里是否已经有这个 hash 名字的文件"""
+    out = root("ls %s 2>/dev/null" % CACERT_SRC).split()
+    return uid_name in out
+
+
+def ensure_cert_smart(force=False, host="127.0.0.1", port=PORT):
+    """
+    一键装证书：
+      1. 已挂载且源里有证书 —— 直接返回
+      2. 项目 certs/ 为空 —— 从 Burp 下载
+      3. 算出 <subject_hash_old>.0 名字，推到手机
+      4. 以系统原有证书为底包挂载（原有证书一张不丢）
+
+    返回 (ok, 说明)
+    """
+    if not force:
+        ok, why = cert_present()
+        if ok:
+            return True, why
+
+    if not port_alive(host, port):
+        return False, ("Burp 没有在 %s:%d 监听 —— 先在 Burp 里 "
+                       "Proxy -> Proxy settings -> 添加 127.0.0.1:%d 监听器"
+                       % (host, port, port))
+
+    # 1) 本地有没有可用证书，没有就去 Burp 拿
+    files = cert_files_local()
+    downloaded = False
+    if not files:
+        print("[*] 本地 certs/ 为空，正在从 Burp 下载证书…")
+        try:
+            p = fetch_burp_cert(host, port)
+            print("[+] 已下载: %s" % os.path.basename(p))
+            downloaded = True
+            files = cert_files_local()
+        except Exception as e:
+            return False, "下载证书失败：%s" % e
+
+    if not files:
+        return False, "没拿到任何证书文件"
+
+    # 2) 算 hash 名字，检查手机是否已装
+    target = None
+    for f in files:
+        name = _cert_hash_name(f)
+        if name:
+            target = (f, name)
+            break
+    if not target:
+        return False, ("算不出 subject_hash_old —— 检查电脑上有没有 openssl "
+                       "（命令行执行 openssl version 看）")
+
+    fpath, hashname = target
+    fp = cert_fingerprint(fpath)
+    already = _cert_installed(hashname)
+
+    if already and not force:
+        print("[i] 手机上已有 %s，跳过重复导入" % hashname)
+    else:
+        print("[*] 证书指纹 %s" % (fp[:16] + "…" if fp else "未知"))
+        print("[*] Android 要求的文件名: %s" % hashname)
+
+    # 3) 挂载（ensure_cert 内部会以系统目录为底包，原有证书全部保留）
+    ok = ensure_cert(force=True)
+    if not ok:
+        return False, "挂载失败，跑 python proxyctl.py doctor 看原因"
+
+    if downloaded:
+        return True, "已从 Burp 下载证书并挂载（%s）" % hashname
+    if already:
+        return True, "证书已在位（%s），挂载完成" % hashname
+    return True, "证书已导入并挂载（%s）" % hashname
+
+
+
 def _cert_hash_name(path):
     """算出 Android 认的 <subject_hash_old>.0 文件名；已经是这个名字就直接用"""
     base = os.path.basename(path)
@@ -442,6 +633,20 @@ def ensure_cert(force=False):
 def cmd_cert(args):
     act = getattr(args, "action", None) or "status"
     mnt, src, dst, auto = _cert_state()
+
+    if act == "install":
+        # 一键安装：没证书就从 Burp 下，有就复用，最后挂进去
+        ok, why = ensure_cert_smart(force=getattr(args, "force", False))
+        print(("[+] " if ok else "[!] ") + why)
+        if not ok:
+            return 1
+        mnt2, src2, dst2, _ = _cert_state()
+        print("挂载状态 : %s" % ("已挂载" if mnt2 else "未挂载"))
+        print("自定义源 : %s  (%d 个)" % (ca_src()[0], src2))
+        print("系统目录 : %s  (%d 个)" % (CACERT_DST, dst2))
+        print("[i] 原有系统证书已保留（以系统目录为底包整体挂载）")
+        print("[i] 重启手机后会自动失效，需要重新执行一次，或先跑 cert auto")
+        return 0
 
     if act == "status":
         ok, why = cert_present()
@@ -647,8 +852,10 @@ def main():
 
     p_cert = sub.add_parser("cert", help="系统证书挂载（让 App 认 Burp CA）")
     p_cert.add_argument("action", nargs="?", default="status",
-                        choices=["status", "on", "off", "auto", "fix"])
+                        choices=["status", "on", "off", "auto", "fix", "install"])
     p_cert.add_argument("--off", action="store_true", help="配合 auto：取消开机自启")
+    p_cert.add_argument("--force", action="store_true",
+                        help="配合 install：就算已装过也重新导一遍")
     p_cert.set_defaults(func=cmd_cert)
 
     p_list = sub.add_parser("list", help="查看当前谁在走代理")

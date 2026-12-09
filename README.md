@@ -72,6 +72,7 @@ aapt 自动从 `Android/Sdk/build-tools/` 挑最高版本，也可用环境变�
 | `clear` | 清空所有转发规则 |
 | `fix` | 修复 adb reverse / route_localnet |
 | `root` | 获取 root（adb root / su + resetprop），`--check` 只看状态 |
+| `cert install` | **一键安装证书**：从 8080 下载 Burp CA，转格式并挂载 |
 | `cert status/on/off` | 证书挂载：查看 / 挂载 / 卸载 |
 | `cert auto [--off]` | 配置开机自动挂载（写 `/data/adb/service.d/99-cacerts.sh`） |
 | `doctor` | 诊断：定位 iptables 加不上的原因 |
@@ -79,12 +80,35 @@ aapt 自动从 `Android/Sdk/build-tools/` 挑最高版本，也可用环境变�
 ### 证书挂载
 
 Android 7 之后用户证书对 App 无效，必须塞进系统目录。做法是把带 Burp CA 的
-`/data/adb/cacerts` bind mount 到 `/system/etc/security/cacerts`：
+`/data/adb/cacerts` bind mount 到 `/system/etc/security/cacerts`。
+
+**一键安装（推荐）**：
 
 ```bash
-python proxyctl.py cert on       # 挂载
+python proxyctl.py cert install
+```
+
+它会自动完成这几步：
+
+1. 检查手机当前是否已经装好证书，装好了就直接返回
+2. 没装的话，从 **`http://127.0.0.1:8080/cert`** 把 Burp 的 CA 拉下来
+   （监听器没提供 `/cert` 时，退一步直接对 8080 做 TLS 握手取自签证书）
+3. 用 openssl 算出 Android 要求的 `<subject_hash_old>.0` 文件名
+4. 推到手机，再 bind mount 进系统证书目录
+
+网页版顶栏有对应的 **「一键安装证书」** 按钮，点一下就行。
+
+> **原有证书不会丢**：挂载前会先把系统证书目录整份复制成底包，再把 Burp CA 叠上去，
+> 整体挂载。所以系统自带的 100 多张根证书一张不少，只是多了一张 Burp。
+> 用 `cert stdout` 能看到底层目录和系统目录的文件数对比。
+
+手工操作的话，也可以把证书文件直接丢进本项目的 `certs/` 目录，
+把 `.der` / `.pem` / `.crt` / 已经算好 hash 的 `.0` 都认。
+
+```bash
+python proxyctl.py cert on       # 挂载（会顺带推 certs/ 里的证书）
 python proxyctl.py cert status   # 确认（系统目录数量应该从 138 涨到 140）
-python proxyctl.py cert off      # 卸载
+python proxyctl.py cert off      # 卸载，恢复原始系统证书
 python proxyctl.py cert auto     # 开机自动挂，reboot 后就不用管了
 ```
 
